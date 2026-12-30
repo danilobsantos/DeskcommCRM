@@ -23,6 +23,7 @@ import { createClient } from "@/lib/supabase/server";
 import { excluirProfissional } from "./providers";
 
 vi.mock("@/lib/auth/server", () => ({
+  mfaEmDivida: vi.fn().mockResolvedValue(false),
   requireAuth: vi.fn(),
   resolveActiveOrg: vi.fn(),
 }));

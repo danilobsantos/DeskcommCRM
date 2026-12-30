@@ -32,12 +32,19 @@ import { randomUUID } from "node:crypto";
 
 import { ok, fail } from "@/lib/api/wrappers";
 import { audit } from "@/lib/audit";
+import { lerAvisosEmJanelas } from "@/lib/ai/avisos-em-janelas";
+import { PAPEL_MINIMO_DA_CENTRAL } from "@/lib/ai/inbox-destino";
 import { requireRole } from "@/lib/auth/require-role";
 import { traduzir } from "@/lib/i18n/dicionario";
 import { logger } from "@/lib/logger";
 import { createAdminClient } from "@/lib/supabase/admin";
+import { buscaEmLotes } from "@/lib/supabase/em-lotes";
+import { createClient } from "@/lib/supabase/server";
 
 export const dynamic = "force-dynamic";
+
+/** Até 5.100 avisos examinados por clique, do mais recente para o mais antigo. */
+const JANELAS_DO_LOTE = 17;
 
 export async function POST(): Promise<Response> {
   const supportDenied = await requireSupportWrite();
@@ -50,34 +57,54 @@ export async function POST(): Promise<Response> {
   // reabrir continua permitido, e a linha resolvida segue visível na aba
   // "Resolvidos". Subir para `manager` exigiria gatear o botão em `manager`
   // também — senão a tela oferece ao atendente o que a rota recusa.
-  const authz = await requireRole("agent", { requestId, resource: "agent_inbox_items" });
+  const authz = await requireRole(PAPEL_MINIMO_DA_CENTRAL, { requestId, resource: "agent_inbox_items" });
   if (!authz.ok) return authz.response;
   const t = (texto: string) => traduzir(texto, authz.user.idioma);
   const { user: authUser, org } = authz;
 
-  // Service role bypassa RLS: o filtro por organização é EXPLÍCITO e vem da org
-  // ativa resolvida do cookie, nunca do corpo. Sem ele o update alcançaria os
-  // avisos de todos os tenants da instalação.
-  //
-  // A visibilidade em DUAS cadeias disjuntas (o aviso da empresa, `para_user_id`
-  // nulo, e o pessoal, `= eu`), em vez de um `.or()`: PostgREST ≤14.3 quebra
-  // `or=` + RETURNING na mesma requisição (42703; pin v12.2.11 do Supabase,
-  // corrigido só no 14.4), e "marcar todos" precisava do retorno dos ids para
-  // contar. São conjuntos disjuntos, então a soma é a mesma de antes.
+  // Só o que ESTA pessoa vê: a sessão lê os abertos (a policy segue o destinatário e o
+  // que o aviso aponta), e o servidor grava exatamente esses.
+  const sessao = await createClient();
   const admin = createAdminClient();
-  const aba = () => admin.from("agent_inbox_items").update({ status: "resolved" }).eq("organization_id", org.orgId).eq("status", "open");
+  const abertos = await lerAvisosEmJanelas<{ id: string; para_user_id: string | null }>(
+    { sessao, admin },
+    { orgId: org.orgId, userId: authUser.id, status: "open" },
+    { colunas: "id, para_user_id", janelas: JANELAS_DO_LOTE },
+  );
+  if (abertos.erro) {
+    return fail("internal_error", t("Falha ao resolver os avisos."), 500, { requestId });
+  }
+
+  // Service role bypassa RLS: organização e ids vêm da sessão e da leitura
+  // visível a este usuário. As duas cadeias disjuntas evitam `.or()` junto de
+  // UPDATE/RETURNING, incompatível com PostgREST em algumas instalações.
+  const idsEmpresa = abertos.linhas.filter((aviso) => aviso.para_user_id === null).map((aviso) => aviso.id);
+  const idsPessoais = abertos.linhas
+    .filter((aviso) => aviso.para_user_id === authUser.id)
+    .map((aviso) => aviso.id);
+  const resolver = (ids: string[], destino: string | null) =>
+    buscaEmLotes<{ id: string }>(ids, (lote) => {
+      let query = admin
+        .from("agent_inbox_items")
+        .update({ status: "resolved" })
+        .eq("organization_id", org.orgId)
+        .eq("status", "open")
+        .in("id", lote);
+      query = destino === null ? query.is("para_user_id", null) : query.eq("para_user_id", destino);
+      return query.select("id");
+    });
   const [empresa, pessoal] = await Promise.all([
-    aba().is("para_user_id", null).select("id"),
-    aba().eq("para_user_id", authUser.id).select("id"),
+    resolver(idsEmpresa, null),
+    resolver(idsPessoais, authUser.id),
   ]);
   if (empresa.error || pessoal.error) {
     logger.error("ai-inbox: falha ao resolver avisos em lote", {
       request_id: requestId,
-      codigo: (empresa.error ?? pessoal.error)?.code ?? "sem_codigo",
+      codigo: "atualizacao_falhou",
     });
     return fail("internal_error", t("Falha ao resolver os avisos."), 500, { requestId });
   }
-  const count = (empresa.data?.length ?? 0) + (pessoal.data?.length ?? 0);
+  const count = empresa.data.length + pessoal.data.length;
   if (count > 0) {
     await audit({
       action: "ai.inbox_item_status_changed",

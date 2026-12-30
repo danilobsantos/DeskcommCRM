@@ -288,6 +288,7 @@ test("fontes e destino entre duas contas, somente leitura e ocupação imediatam
     "a ocupação do Google não veio na lista da agenda",
   ).toBe(true);
   await page.goto("/app/settings/tenant/agenda");
+  await page.getByText("Contas e calendários Google", { exact: true }).click();
   const section = page.getByRole("region", { name: "Suas agendas Google" });
   await expect(section.getByText("Principal local", { exact: true })).toBeVisible();
   const reader = section
@@ -468,6 +469,7 @@ test("retry pela tela usa filtro PostgREST real; conflito exige escolha e conser
     await expect(page.getByText("Alterações sincronizadas.")).toBeVisible();
     await evidence(page, info, "publicado", "[role='dialog']");
     await page.goto("/app/settings/tenant/agenda");
+  await page.getByText("Contas e calendários Google", { exact: true }).click();
     const settings = page.getByRole("region", { name: "Suas agendas Google" });
     await settings
       .locator("div.rounded-md")
@@ -543,6 +545,18 @@ test("retry pela tela usa filtro PostgREST real; conflito exige escolha e conser
     await expect(page.getByText("Alterações sincronizadas.")).toBeVisible();
     await page.setViewportSize({ width: 390, height: 844 });
     await evidence(page, info, "resolvido-mobile", "[role='dialog']");
+
+    // No celular a gaveta ocupa a tela, o X não cobre o título e não rola para fora.
+    const gaveta = page.getByRole("dialog");
+    await gaveta.getByTestId("compromisso-corpo").evaluate((el) => el.scrollTo(0, el.scrollHeight));
+    const caixa = async (alvo: ReturnType<typeof gaveta.locator>) => (await alvo.boundingBox())!;
+    const painel = await caixa(gaveta);
+    const titulo = await caixa(gaveta.getByRole("heading", { name: "Consulta sincronizada" }));
+    const fechar = await caixa(gaveta.getByRole("button", { name: "Fechar", exact: true }));
+    expect(painel.width).toBeGreaterThanOrEqual(389);
+    expect(titulo.x + titulo.width).toBeLessThanOrEqual(fechar.x);
+    expect(fechar.y).toBeGreaterThanOrEqual(0);
+    expect(fechar.height).toBeGreaterThanOrEqual(44);
   } finally {
     if (server)
       await new Promise<void>((resolve, reject) =>

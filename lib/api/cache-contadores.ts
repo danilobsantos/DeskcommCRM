@@ -11,6 +11,9 @@ export interface ContadoresCache {
   all: number;
   closed: number;
   archived: number;
+  truncadas?: readonly ("closed" | "archived")[];
+  pessoal?: number;
+  por_fila?: Record<string, number>;
 }
 
 const TTL_SEGUNDOS = 45;

@@ -75,7 +75,7 @@ function corpo(yml: string, nome: string): string {
     .join("\n");
 }
 
-const IMAGENS = ["conecta-app", "conecta-worker", "conecta-scheduler"];
+const IMAGENS = ["conecta-app", "conecta-worker", "conecta-scheduler", "conecta-voice-agent"];
 
 describe("o canal `stable` move em bloco", () => {
   it("o instrumento está vivo: enxerga os jobs de publish-image.yml", () => {
@@ -108,6 +108,7 @@ describe("o canal `stable` move em bloco", () => {
       // `conecta-scheduler` construíam e publicavam sem que nenhum job as
       // executasse — e o canal `stable` andava sobre um laço morto.
       "imagens-de-fundo-sobem",
+      "juntar-manifestos",
     ]);
   });
 
@@ -115,7 +116,7 @@ describe("o canal `stable` move em bloco", () => {
     expect(corpo(publish, "promover-stable")).not.toMatch(/always\(\)/);
   });
 
-  it("as três imagens são conferidas E promovidas — o canal não anda pela metade nem aqui", () => {
+  it("as quatro imagens são conferidas E promovidas — o canal não anda pela metade nem aqui", () => {
     const t = corpo(publish, "promover-stable");
     const lacos = [...t.matchAll(/for img in ([^;]+); do/g)].map((m) =>
       m[1]!.trim().split(/\s+/).sort(),
@@ -128,6 +129,7 @@ describe("o canal `stable` move em bloco", () => {
     for (const [i, imagens] of lacos.entries()) {
       expect(imagens, `o laço #${i + 1} de promover-stable divergiu da matriz`).toEqual(esperadas);
     }
+    expect(t).toContain('manifesto_tem_plataforma "${REGISTRY}/${dono}/${img}:${numero}" linux/arm64');
   });
 
   it("toda conferência de plataforma vem ANTES do primeiro ponteiro movido", () => {

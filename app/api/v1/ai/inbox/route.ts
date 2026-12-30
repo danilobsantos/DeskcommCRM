@@ -14,7 +14,9 @@ import { ok, fail } from "@/lib/api/wrappers";
 import { requireRole } from "@/lib/auth/require-role";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { createClient } from "@/lib/supabase/server";
-import { avisoVisivelPara, resolverDestinosDosAvisos } from "@/lib/ai/inbox-destino";
+import { lerAvisosEmJanelas } from "@/lib/ai/avisos-em-janelas";
+import { PAPEL_MINIMO_DA_CENTRAL, resolverDestinosDosAvisos } from "@/lib/ai/inbox-destino";
+import { resolverNegocioDosAvisos } from "@/lib/ai/inbox-negocio";
 import { anexarLinkDePagamento } from "@/lib/cobranca/central";
 import { traduzir } from "@/lib/i18n/dicionario";
 
@@ -28,68 +30,116 @@ const querySchema = z.object({
   limit: z.coerce.number().int().min(1).max(200).default(50),
   /** Filtro de gravidade: ausente = todas (a ordem por camadas continua). */
   severity: z.enum(["info", "warn", "critical"]).optional(),
+  /** Quantas janelas de avisos examinar (`AVISOS_POR_JANELA` cada). */
+  alcance: z.coerce.number().int().min(1).max(8).default(1),
 });
+
+const COLUNAS = "id, kind, severity, title, body, ref_kind, ref_id, negocios, status, created_at";
+interface AvisoLido {
+  id: string;
+  kind: string;
+  severity: string;
+  title: string;
+  body: string | null;
+  ref_kind: string | null;
+  ref_id: string | null;
+  negocios: unknown;
+  status: string;
+  created_at: string;
+}
 
 export async function GET(req: NextRequest): Promise<Response> {
   const requestId = randomUUID();
-  const authz = await requireRole("agent", { requestId, resource: "agent_inbox_items" });
+  const authz = await requireRole(PAPEL_MINIMO_DA_CENTRAL, {
+    requestId,
+    resource: "agent_inbox_items",
+  });
   if (!authz.ok) return authz.response;
   const t = (texto: string) => traduzir(texto, authz.user.idioma);
   const { org } = authz;
-  // Aviso com destinatário (0689) só aparece para ele — na lista E no sino.
-  const visivel = avisoVisivelPara(authz.user.id);
 
-  const parsed = querySchema.safeParse(
-    Object.fromEntries(new URL(req.url).searchParams.entries()),
-  );
+  const parsed = querySchema.safeParse(Object.fromEntries(new URL(req.url).searchParams.entries()));
   if (!parsed.success) {
     return fail("validation_failed", t("Query inválida."), 422, {
       requestId,
       details: parsed.error.flatten(),
     });
   }
-  const { status, limit, severity } = parsed.data;
+  const { status, limit, severity, alcance } = parsed.data;
 
+  // A sessão lê: o aviso de um cliente segue a visibilidade do que aponta (`fn_aviso_ao_alcance`).
+  const leitor = await createClient();
   const admin = createAdminClient();
-  // `+1`: o excedente prova `has_more` sem segunda consulta. A tela usa limite
-  // cumulativo ("Carregar mais" aumenta o `limit`), então a ordem por camadas
-  // nunca é quebrada por deslocamento.
-  const take = limit + 1;
-  const buscar = (gravidade?: (typeof GRAVIDADES)[number]) => {
-    let query = admin
-      .from("agent_inbox_items")
-      .select("id, kind, severity, title, body, ref_kind, ref_id, status, created_at")
-      .eq("organization_id", org.orgId)
-      .or(visivel)
-      .order("created_at", { ascending: false })
-      .limit(take);
-    if (status !== "all") query = query.eq("status", status);
-    if (gravidade) query = query.eq("severity", gravidade);
-    return query;
-  };
-  // Ordenar em memória os N mais recentes esconderia um crítico mais antigo
-  // que não coube nos N: a fila aberta é buscada POR CAMADA de gravidade.
-  // ponytail: até 3×limit linhas lidas para devolver `limit`; consulta
-  // sequencial que para quando enche, se um dia pesar.
-  // Com filtro de gravidade, uma consulta só — o fan-out é só para ordenar as
-  // camadas entre si quando todas estão na tela.
-  const camadas = status === "open" && !severity ? GRAVIDADES.map((g) => buscar(g)) : [buscar(severity)];
-  const resultados = await Promise.all(camadas);
-  if (resultados.some((r) => r.error)) {
-    return fail("internal_error", t("Falha ao carregar os avisos."), 500, { requestId });
+  const ler = <T>(
+    estado: string | null,
+    severity: string | undefined,
+    opcoes: { colunas: string; janelas: number; parar?: number },
+  ) =>
+    lerAvisosEmJanelas<T>(
+      { sessao: leitor, admin },
+      { orgId: org.orgId, userId: authz.user.id, status: estado, severity },
+      opcoes,
+    );
+
+  // A fila aberta é lida por camada para conservar a ordem de gravidade.
+  // `severity` limita a lista, mas a contagem do sino continua abrangendo todas.
+  const naFilaAberta = status === "open";
+  const [abertos, historico] = await Promise.all([
+    Promise.all(
+      GRAVIDADES.map((g) => {
+        const entraNaLista = !severity || severity === g;
+        return ler<AvisoLido>(
+          "open",
+          g,
+          naFilaAberta && entraNaLista
+            ? { colunas: COLUNAS, janelas: alcance }
+            : { colunas: "id", janelas: alcance },
+        );
+      }),
+    ),
+    naFilaAberta
+      ? null
+      : ler<AvisoLido>(status === "all" ? null : status, undefined, {
+          colunas: COLUNAS,
+          janelas: alcance,
+          parar: limit + 1,
+        }),
+  ]);
+  const daLista = historico
+    ? [historico]
+    : abertos.filter((_, index) => !severity || GRAVIDADES[index] === severity);
+  // Leitura que falhou não é zero aviso. O erro do banco vai para o log (#6861).
+  const erro = [...abertos, ...daLista].find((l) => l.erro)?.erro;
+  if (erro) {
+    return fail("internal_error", t("Falha ao carregar os avisos."), 500, {
+      requestId,
+      causa: erro,
+    });
   }
-  const todas = resultados.flatMap((r) => r.data ?? []);
-  const data = todas.slice(0, limit);
-  const hasMore = todas.length > limit;
+  const linhas = daLista.flatMap((l) => l.linhas);
+  const data = linhas.slice(0, limit);
+  const contagem = {
+    open_count: abertos.reduce((soma, l) => soma + l.linhas.length, 0),
+    /** Há avisos abertos além dos examinados: a contagem é um piso. */
+    open_count_parcial: abertos.some((l) => !l.completo),
+    /** A lista não encheu e ainda há avisos mais antigos por examinar. */
+    mais_antigos: data.length < limit && daLista.some((l) => !l.completo),
+    has_more: linhas.length > limit || daLista.some((l) => !l.completo),
+  };
 
-  const { count: openCount } = await admin
-    .from("agent_inbox_items")
-    .select("id", { count: "exact", head: true })
-    .eq("organization_id", org.orgId)
-    .or(visivel)
-    .eq("status", "open");
-
-  const comDestino = await resolverDestinosDosAvisos(await createClient(), org.orgId, org.role, data);
-  const items = await anexarLinkDePagamento(admin, org.orgId, org.role, comDestino);
-  return ok({ items, open_count: openCount ?? 0, has_more: hasMore }, { requestId });
+  // O idioma é o de QUEM LÊ: o título do aviso de negócio parado é montado aqui,
+  // com o nome do negócio resolvido ao vivo (o aviso não guarda nome — #5238).
+  const comDestino = await resolverDestinosDosAvisos(
+    leitor,
+    org.orgId,
+    org.role,
+    data,
+    authz.user.idioma,
+  );
+  // #5351: a tarefa e a conversa do negócio são traduzidas aqui, no lote, para
+  // que a tela agrupe avisos E tarefas do mesmo negócio. A lista continua 1:1
+  // com `agent_inbox_items` — o sino e o som leem esta mesma resposta.
+  const comNegocio = await resolverNegocioDosAvisos(leitor, org.orgId, comDestino);
+  const items = await anexarLinkDePagamento(admin, org.orgId, org.role, comNegocio);
+  return ok({ items, ...contagem }, { requestId });
 }

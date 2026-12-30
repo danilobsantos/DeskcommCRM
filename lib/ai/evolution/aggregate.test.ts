@@ -17,6 +17,7 @@ function base(): EvolutionInput {
     costCents: 0,
     inboundCount: 0,
     handoffCount: 0,
+    passagensRegistroDesde: null,
     pipelines: [],
   };
 }
@@ -170,6 +171,14 @@ describe('aggregateEvolution', () => {
     expect(vazio.outcome.handoff_rate).toBe(0);
   });
 
+  it('taxa de handoff é null quando o registro não cobre o período; o dia em que ele começou já cobre', () => {
+    const taxa = (passagensRegistroDesde: string) =>
+      aggregateEvolution({ ...base(), inboundCount: 200, handoffCount: 20, passagensRegistroDesde }).outcome.handoff_rate;
+    expect(taxa('2026-07-02T09:00:00+00:00')).toBeNull();
+    expect(taxa('2026-07-04T00:00:00+00:00')).toBeNull();
+    expect(taxa('2026-07-01T15:00:00+00:00')).toBeCloseTo(0.1);
+  });
+
   it('conta ganhos e perdas pelas transições terminais do funil do agente', () => {
     const p = aggregateEvolution({
       ...base(),
@@ -219,5 +228,23 @@ describe('aggregateEvolution', () => {
     expect(p.activity.by_skill['__proto__']).toBe(1);
     expect(p.activity.by_skill['constructor']).toBe(1);
     expect(p.activity.by_skill['agendamento']).toBe(1);
+  });
+
+  it("turno de número SEM roteador (router_id nulo) não vira lacuna nem atividade do roteador (#4340)", () => {
+    const p = aggregateEvolution({
+      ...base(),
+      routerDecisions: [
+        // Um roteador de verdade que não casou: esta é a lacuna real.
+        { created_at: '2026-07-01T10:00:00Z', outcome: 'no_match', intent_name: null, router_id: 'router-1' },
+        // Número que nunca teve roteador: três turnos, três linhas de rastro.
+        { created_at: '2026-07-01T11:00:00Z', outcome: 'no_match', intent_name: null, router_id: null },
+        { created_at: '2026-07-01T12:00:00Z', outcome: 'no_match', intent_name: null, router_id: null },
+        { created_at: '2026-07-02T09:00:00Z', outcome: 'no_match', intent_name: null, router_id: null },
+      ],
+    });
+
+    expect(p.gaps.router_no_match).toBe(1);
+    const total = p.activity.series.router_decisions.reduce((soma, dia) => soma + dia.value, 0);
+    expect(total).toBe(1);
   });
 });

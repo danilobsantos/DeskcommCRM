@@ -7,7 +7,10 @@ import {
   moveLeadHandler,
   updateLeadHandler,
 } from "@/app/api/v1/leads/_handler";
+import { crmAddLeadNote } from "@/lib/mcp/tools/lead-note";
+import { crmLinkContactToLead } from "@/lib/mcp/tools/leads";
 import type { HandlerCtx } from "@/lib/api/handlers/types";
+import type { McpContext } from "@/lib/mcp/types";
 
 import { pgComoSupabase } from "../pg-como-supabase";
 
@@ -191,5 +194,58 @@ describe("o negócio da outra organização", () => {
       [leadDaVitima],
     );
     expect(depois[0]!.stage_id).toBe(antes[0]!.stage_id);
+  });
+
+  it("NÃO é alcançável por `crm_link_contact_to_lead` — a recusa vem antes de qualquer escrita", async () => {
+    // A ferramenta nova (#1506 F3) recebe `lead_id` + `contact_id`. O dublê
+    // `pgComoSupabase` desta suíte não implementa upsert/delete de propósito
+    // (a suíte não escreve vínculo): se a ferramenta tentasse gravar, o teste
+    // estouraria em vez de "não alcançar". O que se mede é a guarda de
+    // organização do NEGÓCIO, que roda primeiro e responde a recusa nomeada.
+    const ctx: McpContext = {
+      organizationId: ORG_A,
+      role: "agent",
+      actor: { type: "ai_agent", id: "run-de-a", role: "agent" },
+      apiTokenId: "tok-cross-tenant",
+      requestId: "req-cross-tenant",
+      supabase: db as never,
+    };
+    const r = (await crmLinkContactToLead.handler(
+      {
+        lead_id: leadDaVitima,
+        contact_id: "c205e700-0000-4000-8000-00000000c001",
+        acao: "vincular",
+      },
+      ctx,
+    )) as { erro?: { codigo?: string } };
+
+    expect(r.erro?.codigo).toBe("negocio_nao_encontrado");
+  });
+
+  it("`crm_add_lead_note` anota no negócio da própria organização e não alcança o da outra", async () => {
+    const ctxDe = (organizationId: string): McpContext => ({
+      organizationId,
+      role: "agent",
+      actor: { type: "ai_agent", id: "run-da-nota", role: "agent" },
+      apiTokenId: "tok-cross-tenant",
+      requestId: "req-cross-tenant",
+      supabase: db as never,
+    });
+    const anotacoes = async () =>
+      (
+        await pool.query<{ organization_id: string; reason: string }>(
+          "select organization_id, reason from crm_lead_activities where lead_id = $1 and type = 'note'",
+          [leadDaVitima],
+        )
+      ).rows;
+
+    await expect(
+      crmAddLeadNote.handler({ lead_id: leadDaVitima, note: "de fora" }, ctxDe(ORG_A)),
+    ).rejects.toMatchObject({ status: 404 });
+    expect(await anotacoes()).toEqual([]);
+
+    // O controle: a MESMA chamada, feita pela dona do negócio, grava no banco real.
+    await crmAddLeadNote.handler({ lead_id: leadDaVitima, note: "de casa" }, ctxDe(ORG_B));
+    expect(await anotacoes()).toEqual([{ organization_id: ORG_B, reason: "de casa" }]);
   });
 });

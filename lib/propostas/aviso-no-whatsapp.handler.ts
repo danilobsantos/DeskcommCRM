@@ -14,7 +14,7 @@ import { createSupabaseAvisoDb } from "@/lib/escalacao/aviso-ao-suporte";
 import { criarTransporteDoAviso } from "@/lib/escalacao/aviso-ao-suporte.handler";
 import { origemDoDreno } from "@/lib/event-log/origem-do-dreno";
 import { createAdminClient } from "@/lib/supabase/admin";
-import { EVENTO_PROPOSTA_PRONTA, aplicaAvisoDeProposta } from "./aviso-no-whatsapp";
+import { EVENTO_PROPOSTA_PRONTA, aplicaAvisoDeProposta, carregaPropostaDoAviso } from "./aviso-no-whatsapp";
 import { resolverPadroesDaProposta } from "./padroes-da-organizacao";
 
 export const AVISO_DE_PROPOSTA_HANDLER_KEY = "propostas-aviso-no-whatsapp.v1";
@@ -35,15 +35,16 @@ export const avisoDePropostaNoWhatsAppHandler: EventHandler = {
               return resolverPadroesDaProposta((data as { settings?: unknown } | null)?.settings).avisarNoWhatsApp;
             },
             carregaConfig: (orgId) => doCaso.carregaConfig(orgId),
-            async carregaProposta(orgId, propostaId) {
-              const { data } = await admin
-                .from("crm_proposals")
-                .select("titulo, status, contact_id")
-                .eq("organization_id", orgId)
-                .eq("id", propostaId)
-                .maybeSingle();
-              return (data as { titulo: string | null; status: string; contact_id: string | null } | null) ?? null;
+            // A MESMA leitura do aviso de caso: a #3803 resolve o destino pela
+            // mesma função nas duas rotas (conversa → negócio → carteira); a
+            // proposta com negócio passa o `leadId` e só ele decide. Sem
+            // `comMarca`: "Não enviar aviso de caso" (#4989) não vale para
+            // proposta, e ela não espera essa leitura.
+            async carregaMundoDoAviso(entrada) {
+              const { carregaMundoDoAviso } = await import("@/lib/escalacao/membros-do-aviso");
+              return carregaMundoDoAviso(admin, entrada);
             },
+            carregaProposta: (orgId, propostaId) => carregaPropostaDoAviso(admin, orgId, propostaId),
             async avisoAberto(orgId, propostaId) {
               const { data } = await admin
                 .from("agent_inbox_items")
@@ -65,6 +66,7 @@ export const avisoDePropostaNoWhatsAppHandler: EventHandler = {
               return nomeDoContato(data as { name: string | null; display_name: string | null } | null);
             },
             carregaCanal: (orgId, canalId) => doCaso.carregaCanal(orgId, canalId),
+            destinoEhDaPropriaOrganizacao: (orgId, telefone) => doCaso.destinoEhDaPropriaOrganizacao(orgId, telefone),
             registraJidDoAviso: (orgId, jid) => doCaso.registraJidDoAviso(orgId, jid),
             marcaDaOrganizacao: (orgId) => doCaso.marcaDaOrganizacao(orgId),
           },

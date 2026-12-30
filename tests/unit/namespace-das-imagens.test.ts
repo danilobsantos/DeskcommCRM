@@ -308,7 +308,7 @@ describe("o kit aponta para o que o CI realmente publica", () => {
 
   it("as imagens do kit são exatamente as que o workflow constrói", () => {
     // Eram três até a telefonia por SIP entrar como módulo opcional (#677) e
-    // trazer a quarta (`deskcomm-voice-agent`). O número não é o invariante — a
+    // trazer a quarta (`conecta-voice-agent`). O número não é o invariante — a
     // IGUALDADE entre as duas listas é; prendê-lo em 3 fez este caso reprovar a
     // imagem nova em vez de reprovar a divergência. Fica um piso, que é o que o
     // caso precisa para não passar sobre lista vazia.

@@ -42,9 +42,10 @@ import {
   MAXIMO_DE_DIAS,
   type CodigoDeRecusaDaConsulta,
 } from "@/lib/agenda/consulta";
+import { DURACAO_MAXIMA_MIN, DURACAO_MINIMA_MIN } from "@/lib/agenda/duracao-escolhida";
+import { lerJornadaDoBanco } from "@/lib/agenda/jornada";
+import { resolveAuthDual, tetoDeEscritaDoToken } from "@/lib/api/auth-dual";
 import { fail, ok } from "@/lib/api/wrappers";
-import { requireRole } from "@/lib/auth/require-role";
-import { createClient } from "@/lib/supabase/server";
 import { traduzir } from "@/lib/i18n/dicionario";
 import { logger } from "@/lib/logger";
 
@@ -54,15 +55,30 @@ const querySchema = z.object({
   provider_id: z.string().uuid().optional(),
   de: z.string().datetime({ offset: true }),
   ate: z.string().datetime({ offset: true }),
+  /**
+   * A duração escolhida para este atendimento, em minutos (issue #3709).
+   *
+   * A faixa é a MESMA dos moldes (`lib/agenda/duracao-escolhida.ts`). Recusar
+   * um valor fora dela aqui é o que impede a tela de pedir 3 minutos e receber
+   * uma lista que a escrita vai barrar depois.
+   */
+  duracao_minutos: z.coerce
+    .number()
+    .int()
+    .min(DURACAO_MINIMA_MIN)
+    .max(DURACAO_MAXIMA_MIN)
+    .optional(),
 });
 
 export async function GET(req: NextRequest): Promise<Response> {
   const requestId = randomUUID();
 
-  const authz = await requireRole("viewer", { requestId, resource: "agenda" });
+  // `tokenRole: "agent"`: a tool MCP que faz a mesma consulta (`crm_find_free_slots`,
+  // `lib/mcp/tools/agendamento.ts`) exige `agent`, e o token não pode ler por aqui o que a IA não lê.
+  const authz = await resolveAuthDual(req, { requestId, resource: "agenda", role: "viewer", scope: "mcp:read", tokenRole: "agent" });
   if (!authz.ok) return authz.response;
-  const t = (texto: string) => traduzir(texto, authz.user.idioma);
-  const { org: activeOrg } = authz;
+  const teto = await tetoDeEscritaDoToken(authz, "agenda_horarios_livres", requestId); if (teto) return teto;
+  const t = (texto: string) => traduzir(texto, authz.idioma ?? "pt-BR");
 
   const url = new URL(req.url);
   const parsed = querySchema.safeParse({
@@ -71,6 +87,7 @@ export async function GET(req: NextRequest): Promise<Response> {
     provider_id: url.searchParams.get("provider_id") ?? undefined,
     de: url.searchParams.get("de") ?? undefined,
     ate: url.searchParams.get("ate") ?? undefined,
+    duracao_minutos: url.searchParams.get("duracao_minutos") ?? undefined,
   });
   if (!parsed.success) {
     return fail("validation_failed", t("Consulta inválida."), 422, {
@@ -92,12 +109,12 @@ export async function GET(req: NextRequest): Promise<Response> {
     });
   }
 
-  const supabase = await createClient();
+  const supabase = authz.supabase;
 
   // O miolo mora em `lib/agenda/consulta.ts` porque as ferramentas MCP precisam
   // do MESMO cálculo sem ter request nem cookie. Duas coletas dariam à IA e à
   // tela respostas diferentes sobre o mesmo horário.
-  const consulta = await horariosLivresDaOrg(supabase, activeOrg.orgId, {
+  const consulta = await horariosLivresDaOrg(supabase, authz.organizationId, {
     eventTypeId: parsed.data.event_type_id,
     eventTypeSlug: null,
     ownerUserId: parsed.data.provider_id ? null : parsed.data.owner_user_id ?? null,
@@ -105,7 +122,30 @@ export async function GET(req: NextRequest): Promise<Response> {
     de,
     ate,
     agora: new Date(),
+    // A duração escolhida na tela; ausente = a do serviço. O motor usa o valor
+    // para exigir o tamanho certo livre em cada slot (issue #3709).
+    duracaoMin: parsed.data.duracao_minutos ?? null,
   });
+
+  // Quem ainda não tem linha de disponibilidade recebe a mesma resposta de quem
+  // tem a jornada vazia: nada falhou, só não há horário publicado. Com 422, uma
+  // pessoa nessa situação fazia o Quadro inteiro dizer que não carregou.
+  // A leitura sai de `lerJornadaDoBanco({})`, a mesma que a jornada vazia faz.
+  const vazia = !consulta.ok && consulta.semCadastro ? lerJornadaDoBanco({}) : null;
+  if (vazia?.ok) {
+    return ok(
+      {
+        slots: [],
+        fuso_da_regra: vazia.jornada.timezone,
+        publicou_horarios: vazia.publicouHorarios,
+        fuso_suposto: vazia.fusoSuposto,
+        fontes_defasadas: [],
+        google_cobertura_parcial: false,
+        agenda_externa_nunca_lida: false,
+      },
+      { requestId },
+    );
+  }
 
   if (!consulta.ok) {
     // O consumidor desta rota é a TELA DO OPERADOR, então vai o motivo com o
@@ -114,13 +154,16 @@ export async function GET(req: NextRequest): Promise<Response> {
     const status: Record<CodigoDeRecusaDaConsulta, { codigo: string; http: number }> = {
       tipo_desconhecido: { codigo: "not_found", http: 404 },
       tipo_desativado: { codigo: "validation_failed", http: 422 },
+      tipo_de_sistema_externo: { codigo: "agenda_tipo_de_sistema_externo", http: 422 },
+      amigo_context_required: { codigo: "agenda_amigo_context_required", http: 422 },
+      feegow_context_required: { codigo: "agenda_feegow_context_required", http: 422 },
       sem_responsavel: { codigo: "validation_failed", http: 422 },
       jornada_mal_configurada: { codigo: "validation_failed", http: 422 },
       erro_interno: { codigo: "internal_error", http: 500 },
     };
     if (consulta.codigo === "erro_interno") {
       logger.error("Falha ao consultar horários livres", {
-        organization_id: activeOrg.orgId,
+        organization_id: authz.organizationId,
         motivo: consulta.motivoParaOperador,
         requestId,
       });
@@ -151,6 +194,7 @@ export async function GET(req: NextRequest): Promise<Response> {
       // por inteiro. Sai da mesma função que serve às ferramentas MCP, para a
       // tela e a IA nunca discordarem sobre o mesmo horário.
       agenda_externa_nunca_lida: consulta.agendaExternaNuncaLida,
+      ...(consulta.servico ? { servico: consulta.servico } : {}),
     },
     { requestId },
   );

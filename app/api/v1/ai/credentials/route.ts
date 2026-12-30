@@ -18,6 +18,7 @@ import { ok, fail } from "@/lib/api/wrappers";
 import { requireRole } from "@/lib/auth/require-role";
 import { guardarCredencial, MENSAGEM_ASSINATURA_SO_PELO_LOGIN } from "@/lib/ai/credenciais/guardar";
 import { IDS_COM_CHAVE } from "@/lib/ai/pontos/provedores";
+import { IDS_DE_SERVICO } from "@/lib/ai/pontos/provedores-de-servico";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { createClient } from "@/lib/supabase/server";
 import { traduzir } from "@/lib/i18n/dicionario";
@@ -28,12 +29,19 @@ const SAFE_COLUMNS =
   "id, organization_id, provider, label, api_key_last4, base_url, validated_at, validation_error, models_available, is_active, created_by, created_at, updated_at";
 
 const createSchema = z.object({
+  organizacao_da_aba: z.uuid().optional(),
+  usuario_da_aba: z.uuid().optional(),
   // Derivado de `lib/ai/pontos/provedores.ts`, a lista única desde a migration
   // 0127. Enquanto era uma cópia à mão, o banco aceitava OpenRouter e ESTA rota
   // recusava com 422 — o operador via a tela de Provedores oferecer OpenRouter
   // e não tinha onde cadastrar a chave. A UNIÃO, e não só quem conversa: a
   // chave do Jev (que só decide) se cadastra por aqui também.
-  provider: z.enum(IDS_COM_CHAVE),
+  //
+  // `IDS_DE_SERVICO` entra na MESMA rota (não um endpoint próprio): a
+  // credencial é a mesma tabela, a mesma cifra, o mesmo audit — só o
+  // vocabulário de quem pode ser escolhido é separado (ver o cabeçalho de
+  // `provedores-de-servico.ts`).
+  provider: z.enum([...IDS_COM_CHAVE, ...IDS_DE_SERVICO]),
   label: z.string().trim().min(1).max(80),
   api_key: z.string().trim().min(8).max(2048),
   /**
@@ -90,6 +98,12 @@ export async function POST(req: NextRequest): Promise<Response> {
     });
   }
   const input = parsed.data;
+  if (
+    (input.organizacao_da_aba && input.organizacao_da_aba !== activeOrg.orgId) ||
+      (input.usuario_da_aba && input.usuario_da_aba !== authUser.id)
+  ) {
+    return fail("conflict", t("A conta ou empresa mudou. Reabra o primeiro acesso."), 409, { requestId });
+  }
   const provider = input.provider;
 
   // Barra final removida antes de gravar, como `lib/webhooks/url-publica.ts`

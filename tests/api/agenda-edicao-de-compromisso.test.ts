@@ -270,13 +270,13 @@ describe("PATCH title/description/contact_id/conversation_id/event_type_id", () 
     expect(patches).toHaveLength(1);
     expect(patches[0]).toMatchObject({
       event_type_id: TIPO_LONGO,
-      starts_at: INICIO,
       // 30min → 60min, mesmo início.
       ends_at: "2026-09-21T14:00:00.000Z",
     });
+    expect(patches[0]).not.toHaveProperty("starts_at");
     expect(consulta.horarios).toHaveBeenCalled();
     expect(deps.audit).toHaveBeenCalledWith(
-      expect.objectContaining({ action: "agenda.appointment_rescheduled" }),
+      expect.objectContaining({ action: "agenda.appointment_updated" }),
     );
   });
 
@@ -352,8 +352,8 @@ describe("criação sem título usa o nome do cliente", () => {
 
 describe("migration 9015 e baseline aplicam as mesmas colunas", () => {
   const RAIZ = join(__dirname, "..", "..");
-  const CHAVES = ["p_patch?'title'", "p_patch?'description'", "p_patch?'contact_id'", "p_patch?'conversation_id'", "p_patch?'event_type_id'"];
-  const STAMP = "new.contact_id)";
+  const CAMPOS = ["title", "description", "contact_id", "conversation_id", "event_type_id"];
+  const STAMP = /changed\s*:=\s*row\([^;]*\bnew\.contact_id(?:,|\))/;
 
   it("o SET do núcleo e o carimbo do Google existem nos dois artefatos", () => {
     const migracao = readFileSync(
@@ -361,21 +361,39 @@ describe("migration 9015 e baseline aplicam as mesmas colunas", () => {
       "utf8",
     );
     const baseline = readFileSync(join(RAIZ, "supabase/baseline.sql"), "utf8");
-    for (const chave of CHAVES) {
-      expect(migracao, `migration sem ${chave}`).toContain(chave);
-      expect(baseline, `baseline sem ${chave}`).toContain(chave);
+    const inicioFinal = baseline.lastIndexOf(
+      "create or replace function public.fn_appointment_change_core",
+    );
+    const fimFinal = baseline.indexOf("$$;", inicioFinal);
+    const nucleoFinal = baseline.slice(inicioFinal, fimFinal + 3);
+    const inicioCarimbo = baseline.lastIndexOf(
+      "create or replace function public.fn_google_projection_stamp",
+    );
+    const fimCarimbo = baseline.indexOf("$$;", inicioCarimbo);
+    const carimboFinal = baseline.slice(inicioCarimbo, fimCarimbo + 3);
+    expect(inicioFinal, "baseline sem a definição final do núcleo").toBeGreaterThanOrEqual(0);
+    expect(inicioCarimbo, "baseline sem a definição final do carimbo Google").toBeGreaterThanOrEqual(0);
+    for (const campo of CAMPOS) {
+      const apareceNoPatch = new RegExp(`p_patch\\s*\\?\\s*'${campo}'`);
+      expect(migracao, `migration sem ${campo}`).toMatch(apareceNoPatch);
+      expect(nucleoFinal, `definição final do baseline sem ${campo}`).toMatch(apareceNoPatch);
     }
     // O carimbo do Google vigia o paciente nos dois.
-    expect(migracao).toContain(STAMP);
-    expect(baseline).toContain(STAMP);
+    expect(migracao).toMatch(STAMP);
+    expect(carimboFinal).toMatch(STAMP);
   });
 
   it("a 9018 aplica o par do profissional nos dois artefatos", () => {
     const migracao = readFileSync(
-      join(RAIZ, "supabase/migrations/20261008000000_9018_edicao_troca_profissional.sql"),
+      join(RAIZ, "supabase/migrations/20261230054212_9848_edicao_troca_profissional.sql"),
       "utf8",
     );
-    const baseline = readFileSync(join(RAIZ, "supabase/baseline.sql"), "utf8");
+    const baselineCompleto = readFileSync(join(RAIZ, "supabase/baseline.sql"), "utf8");
+    const inicioFinal = baselineCompleto.lastIndexOf(
+      "create or replace function public.fn_appointment_change_core",
+    );
+    const fimFinal = baselineCompleto.indexOf("$$;", inicioFinal);
+    const baseline = baselineCompleto.slice(inicioFinal, fimFinal + 3);
     for (const chave of ["p_patch?'owner_user_id'", "p_patch?'provider_id'"]) {
       expect(migracao, `9018 sem ${chave}`).toContain(chave);
       expect(baseline, `baseline sem ${chave}`).toContain(chave);

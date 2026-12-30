@@ -1,6 +1,7 @@
 "use client";
 import { usePermission } from "@/hooks/auth/AuthProvider";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useConsultaDepoisDeMontar } from "@/hooks/ui/useDepoisDeMontar";
 import { apiClient } from "@/lib/api/client";
 import type { AgentInboxSeverity } from "@/lib/ai/agent-inbox-copy";
 import type { DestinoDoAviso } from "@/lib/ai/inbox-destino";
@@ -21,43 +22,42 @@ export interface AgentInboxItem {
   status: "open" | "ack" | "resolved";
   created_at: string;
   destination: DestinoDoAviso;
-  /** Ausente em respostas antigas; a linha do contato só desenha quando há. */
   contato?: ContatoDoAvisoNaTela | null;
-  /** Só nos avisos da cobrança, e só para quem administra: o link que paga em um clique. */
+  negocio_id?: string | null;
   link_de_pagamento?: string | null;
 }
 
 export interface AgentInboxData {
   items: AgentInboxItem[];
   open_count: number;
-  /** Ausente em respostas antigas; a tela usa `items.length >= limit` então. */
   has_more?: boolean;
+  open_count_parcial?: boolean;
+  mais_antigos?: boolean;
 }
 
 export type FiltroDeGravidade = AgentInboxSeverity | "todas";
 
-/** Central de avisos do runtime (F1). Polling 30s — avisos nascem no worker. */
 export function useAgentInbox(
   status: "open" | "resolved" = "open",
-  opcoes?: { gravidade?: FiltroDeGravidade; limite?: number },
+  opcoes: { gravidade?: FiltroDeGravidade; limite?: number; alcance?: number } = {},
 ) {
   const podeConsultar = usePermission("ai.inbox.view");
-  const gravidade = opcoes?.gravidade ?? "todas";
-  const limite = opcoes?.limite ?? 50;
-  const params = new URLSearchParams({ status, limit: String(limite) });
+  const gravidade = opcoes.gravidade ?? "todas";
+  const limite = opcoes.limite ?? 50;
+  const alcance = opcoes.alcance ?? 1;
+  const params = new URLSearchParams({ status, limit: String(limite), alcance: String(alcance) });
   if (gravidade !== "todas") params.set("severity", gravidade);
-  const query = params.toString();
-  return useQuery({
+  const consulta = useConsultaDepoisDeMontar(useQuery({
     enabled: podeConsultar,
-    queryKey: ["agent-inbox", status, gravidade, limite],
+    queryKey: ["agent-inbox", status, gravidade, limite, alcance],
     // 30 s: é esta leitura que toca o som da etapa que avisa e do pedido de
     // pessoa (`useSonsDaCentral`) — um minuto de atraso num pedido de pessoa pesa.
     refetchInterval: 30_000,
-    queryFn: () =>
-      apiClient
-        .get<{ data: AgentInboxData }>(`/api/v1/ai/inbox?${query}`)
-        .then((r) => r.data),
-  });
+    queryFn: () => apiClient
+      .get<{ data: AgentInboxData }>(`/api/v1/ai/inbox?${params.toString()}`)
+      .then((r) => r.data),
+  }), podeConsultar);
+  return { ...consulta, podeConsultar };
 }
 
 export function useUpdateInboxItem() {
@@ -65,6 +65,19 @@ export function useUpdateInboxItem() {
   return useMutation({
     mutationFn: ({ id, status }: { id: string; status: "open" | "resolved" }) =>
       apiClient.patch(`/api/v1/ai/inbox/${id}`, { status }),
+    onSettled: () => qc.invalidateQueries({ queryKey: ["agent-inbox"] }),
+  });
+}
+
+/**
+ * Doc 301 = B: dispara o que a automação segurou porque a IA mexeu no modo
+ * assistido. O servidor fecha o aviso no mesmo ato (é a trava contra disparo em
+ * dobro), e o reabre quando nada saiu.
+ */
+export function useDispararAcoesParadas() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (runId: string) => apiClient.post(`/api/v1/automation-rules/runs/${runId}/disparar`, {}),
     onSettled: () => qc.invalidateQueries({ queryKey: ["agent-inbox"] }),
   });
 }

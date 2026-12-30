@@ -7,7 +7,7 @@ import type { z } from "zod";
 import { audit } from "@/lib/audit";
 import { providerCreateSchema, providerUpdateSchema } from "@/lib/agenda/providers";
 import { podeAdministrarEmpresa } from "@/lib/auth/pode-administrar-empresa";
-import { requireAuth, resolveActiveOrg } from "@/lib/auth/server";
+import { mfaEmDivida, requireAuth, resolveActiveOrg } from "@/lib/auth/server";
 import { ROLE_RANK } from "@/lib/auth/types";
 import { ipDoCliente } from "@/lib/http/ip-do-cliente";
 import { supportWriteError } from "@/lib/impersonate/support";
@@ -34,6 +34,7 @@ export async function criarProfissional(input: {
   if (!podeAdministrarEmpresa(user, activeOrg) && ROLE_RANK[activeOrg.role] < ROLE_RANK.manager) {
     return { ok: false, error: "Permissão insuficiente." };
   }
+  if (await mfaEmDivida()) return { ok: false, error: "mfa_required" };
 
   const parsed = providerCreateSchema.safeParse(input);
   if (!parsed.success) return { ok: false, error: "Dados inválidos." };
@@ -83,6 +84,7 @@ export async function atualizarProfissional(
   if (!podeAdministrarEmpresa(user, activeOrg) && ROLE_RANK[activeOrg.role] < ROLE_RANK.manager) {
     return { ok: false, error: "Permissão insuficiente." };
   }
+  if (await mfaEmDivida()) return { ok: false, error: "mfa_required" };
 
   const parsed = editarSchema.safeParse(input);
   if (!parsed.success) return { ok: false, error: "Dados inválidos." };
@@ -135,6 +137,7 @@ export async function excluirProfissional(providerId: string): Promise<ProviderA
   if (!podeAdministrarEmpresa(user, activeOrg) && ROLE_RANK[activeOrg.role] < ROLE_RANK.manager) {
     return { ok: false, error: "Permissão insuficiente." };
   }
+  if (await mfaEmDivida()) return { ok: false, error: "mfa_required" };
 
   if (typeof providerId !== "string" || providerId.length === 0) {
     return { ok: false, error: "Dados inválidos." };
@@ -200,6 +203,7 @@ export async function alternarProfissionalAtivo(
   if (!podeAdministrarEmpresa(user, activeOrg) && ROLE_RANK[activeOrg.role] < ROLE_RANK.manager) {
     return { ok: false, error: "Permissão insuficiente." };
   }
+  if (await mfaEmDivida()) return { ok: false, error: "mfa_required" };
 
   const supabase = await createClient();
   const { error } = await supabase
@@ -240,6 +244,7 @@ export async function salvarJornadaProfissional(
   if (!podeAdministrarEmpresa(user, activeOrg) && ROLE_RANK[activeOrg.role] < ROLE_RANK.manager) {
     return { ok: false, error: "Permissão insuficiente." };
   }
+  if (await mfaEmDivida()) return { ok: false, error: "mfa_required" };
 
   const parsed = jornadaSchema.safeParse(schedule);
   if (!parsed.success) return { ok: false, error: "Jornada inválida." };

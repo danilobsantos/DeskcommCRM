@@ -1,4 +1,6 @@
 import { protecaoAgendaSupabase, type ProtecaoAgenda } from "@/lib/agenda/protecao-followup";
+import { buscaEmLotes } from "@/lib/supabase/em-lotes";
+import { STATUS_QUE_MORREM } from "@/lib/followup/saida-da-etapa";
 import type { Role } from "@/lib/auth/types";
 /**
  * O RADAR DE RISCO, montado — a lista de demandas abertas que esfriaram.
@@ -18,6 +20,7 @@ import type { Role } from "@/lib/auth/types";
  */
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { nomeDoContato, type ContatoNomeavel } from "@/lib/contacts/rotulo-do-contato";
+import { ehComercial } from "@/lib/leads/elegibilidade-comercial";
 
 import {
   classifyRisk,
@@ -139,6 +142,8 @@ export interface OpcoesDoRadar {
    * do `SCAN_CAP`.
    */
   contactId?: string;
+  /** Kanban badge lookup: one pipeline, without the organization-wide reports. */
+  pipelineId?: string;
 }
 
 export async function carregaRadarDeRisco(
@@ -146,8 +151,7 @@ export async function carregaRadarDeRisco(
   opts: OpcoesDoRadar,
 ): Promise<RadarDeRisco> {
   const organizationId = opts.organizationId;
-  const limit = opts.limit ?? 50;
-  const minHours = opts.minHours ?? RADAR_MIN_HOURS_PADRAO;
+  const limit = opts.limit ?? (opts.pipelineId ? SCAN_CAP : 50);
   const now = opts.now ?? new Date();
   const nowIso = now.toISOString();
 
@@ -163,11 +167,13 @@ export async function carregaRadarDeRisco(
   // forma a investigar é o join embutido — `crm_pipelines!inner(is_archived)` com
   // `.eq("crm_pipelines.is_archived", false)` —, que não carrega ids na URL. Não
   // medida: com ~50 funis arquivados são ~2 KB, dentro de qualquer limite.
-  const { data: arquivados, error: arquivadosErr } = await admin
+  let consultaDeArquivados = admin
     .from("crm_pipelines")
     .select("id")
     .eq("organization_id", organizationId)
     .eq("is_archived", true);
+  if (opts.pipelineId) consultaDeArquivados = consultaDeArquivados.eq("id", opts.pipelineId);
+  const { data: arquivados, error: arquivadosErr } = await consultaDeArquivados;
   if (arquivadosErr) throw new Error(`radar_pipelines_failed: ${arquivadosErr.message}`);
   const funisArquivados = (arquivados ?? []).map((p) => p.id as string);
 
@@ -177,27 +183,23 @@ export async function carregaRadarDeRisco(
       "id, title, contact_id, owner_user_id, owner_kind, owner_agent_id, stage_id, last_activity_at, created_at, pipeline_id",
     )
     .eq("organization_id", organizationId)
-    .eq("status", "open");
+    .eq("status", "open")
+    // #4191 — negócio classificado como NÃO comercial sai do Radar comercial.
+    // O filtro é o PREDICADO CANÔNICO (`ehNaoComercial`), não uma lista de ids
+    // montada aqui: com ele, as duas listas derivadas de `rows` abaixo
+    // (propostas vencidas e propostas esperando revisão) caem junto, porque
+    // ambas cruzam `leadsValidos`. Filtrar só no frontend esconderia o card e
+    // deixaria a IA (`lib/mcp/tools/retencao.ts`) cobrando o mesmo negócio.
+    .is("nao_comercial_em", null);
   if (funisArquivados.length > 0) {
     consultaDeLeads = consultaDeLeads.not("pipeline_id", "in", `(${funisArquivados.join(",")})`);
   }
   if (opts.contactId) consultaDeLeads = consultaDeLeads.eq("contact_id", opts.contactId);
-  // Fase 1: leads e demandas em paralelo (independentes entre si). O `select`
-  // das demandas traz `contacts(name, display_name)` porque o mapeamento lá
-  // embaixo resolve o nome pelo módulo `nomeDoContato`.
-  let consultaDeDemandas = admin
-    .from("demandas")
-    .select("id, lead_id, contact_id, aberta_em, origem, contacts(name, display_name)")
-    .eq("organization_id", organizationId)
-    .is("fechada_em", null)
-    .is("proximo_passo", null);
-  if (opts.contactId) consultaDeDemandas = consultaDeDemandas.eq("contact_id", opts.contactId);
-  const [{ data: leads, error: leadsErr }, { data: semPasso, error: demandaErr }] = await Promise.all([
-    consultaDeLeads.order("last_activity_at", { ascending: true, nullsFirst: true }).limit(SCAN_CAP),
-    consultaDeDemandas.order("aberta_em", { ascending: true }).limit(SCAN_CAP),
-  ]);
+  if (opts.pipelineId) consultaDeLeads = consultaDeLeads.eq("pipeline_id", opts.pipelineId);
+  const { data: leads, error: leadsErr } = await consultaDeLeads
+    .order("last_activity_at", { ascending: true, nullsFirst: true })
+    .limit(SCAN_CAP);
   if (leadsErr) throw new Error(`radar_query_failed: ${leadsErr.message}`);
-  if (demandaErr) throw new Error(`radar_demandas_failed: ${demandaErr.message}`);
 
   const rows = leads ?? [];
 
@@ -209,69 +211,39 @@ export async function carregaRadarDeRisco(
   const agentIds = [
     ...new Set(rows.map((l) => l.owner_agent_id).filter((a): a is string => a !== null)),
   ];
+  const agentNameById = new Map<string, string>();
+  if (!opts.pipelineId && agentIds.length > 0) {
+    const { data: agents } = await admin
+      .from("ai_agents")
+      .select("id, name")
+      .eq("organization_id", organizationId)
+      .in("id", agentIds);
+    for (const a of (agents ?? []) as Array<{ id: string; name: string }>) {
+      agentNameById.set(a.id, a.name);
+    }
+  }
 
   // Janela de esfriamento POR ESTÁGIO (decisão §3.3): "sem resposta há 2 dias" é
   // normal numa negociação e é abandono num agendamento. Uma fonte só —
   // resolveStageWindow — para o radar e o card nunca discordarem do mesmo lead.
   const stageIds = [...new Set(rows.map((l) => l.stage_id).filter(Boolean))];
+  const windowByStage = new Map<string, ReturnType<typeof resolveStageWindow>>();
+  if (stageIds.length > 0) {
+    const { data: stages } = await admin
+      .from("crm_stages")
+      .select("id, expected_duration_hours")
+      .eq("organization_id", organizationId)
+      .in("id", stageIds);
+    for (const s of (stages ?? []) as Array<{
+      id: string;
+      expected_duration_hours: number | null;
+    }>) {
+      windowByStage.set(s.id, resolveStageWindow(s));
+    }
+  }
   const contactIds = [
     ...new Set(rows.map((l) => l.contact_id).filter((c): c is string => c !== null)),
   ];
-
-  // Fase 2: disparar em paralelo TODAS as queries de enriquecimento dos leads
-  const [agentsRes, stagesRes, followupsRes, convsRes, contactsRes] = await Promise.all([
-    agentIds.length > 0
-      ? admin
-          .from("ai_agents")
-          .select("id, name")
-          .eq("organization_id", organizationId)
-          .in("id", agentIds)
-      : Promise.resolve({ data: [] }),
-    stageIds.length > 0
-      ? admin
-          .from("crm_stages")
-          .select("id, expected_duration_hours")
-          .eq("organization_id", organizationId)
-          .in("id", stageIds)
-      : Promise.resolve({ data: [] }),
-    contactIds.length > 0
-      ? admin
-          .from("cron_jobs")
-          .select("contact_id, next_run_at")
-          .eq("organization_id", organizationId)
-          .eq("kind", "at")
-          .eq("enabled", true)
-          .gt("next_run_at", nowIso)
-          .in("contact_id", contactIds)
-      : Promise.resolve({ data: [] }),
-    contactIds.length > 0
-      ? admin
-          .from("conversations")
-          .select("id, contact_id, assignee_kind")
-          .eq("organization_id", organizationId)
-          .in("contact_id", contactIds)
-      : Promise.resolve({ data: [] }),
-    contactIds.length > 0
-      ? admin
-          .from("contacts")
-          .select("id, name, display_name")
-          .eq("organization_id", organizationId)
-          .in("id", contactIds)
-      : Promise.resolve({ data: [] }),
-  ]);
-
-  const agentNameById = new Map<string, string>();
-  for (const a of (agentsRes.data ?? []) as Array<{ id: string; name: string }>) {
-    agentNameById.set(a.id, a.name);
-  }
-
-  const windowByStage = new Map<string, ReturnType<typeof resolveStageWindow>>();
-  for (const s of (stagesRes.data ?? []) as Array<{
-    id: string;
-    expected_duration_hours: number | null;
-  }>) {
-    windowByStage.set(s.id, resolveStageWindow(s));
-  }
 
   // Follow-ups agendados no futuro por contato (mais próximo primeiro) — "em voo".
   const followupByContact = new Map<string, string>();
@@ -279,17 +251,72 @@ export async function carregaRadarDeRisco(
   const convByContact = new Map<string, { id: string; assignee_kind: "user" | "ai" | null }>();
   const nameByContact = new Map<string, string | null>();
 
-  for (const f of followupsRes.data ?? []) {
-    const prev = followupByContact.get(f.contact_id);
-    if (!prev || f.next_run_at < prev) followupByContact.set(f.contact_id, f.next_run_at);
-  }
-  for (const c of convsRes.data ?? []) {
-    if (!convByContact.has(c.contact_id)) {
-      convByContact.set(c.contact_id, { id: c.id, assignee_kind: c.assignee_kind ?? null });
+  if (contactIds.length > 0) {
+    const contactsForLabels = opts.pipelineId ? [] : contactIds;
+    // `.in()` em lotes: a lista cresce com a base (o quadro quebrou com 415
+    // leads, e aqui são os contatos de todos os negócios abertos). Um `.in()`
+    // único com 430 uuids já passa do teto de header do Node.
+    const [followups, enrollments, convs, contacts] = await Promise.all([
+      buscaEmLotes(contactIds, (lote) =>
+        admin
+          .from("cron_jobs")
+          .select("contact_id, next_run_at")
+          .eq("organization_id", organizationId)
+          .eq("kind", "at")
+          .eq("enabled", true)
+          .gt("next_run_at", nowIso)
+          .in("contact_id", lote),
+      ),
+      buscaEmLotes(contactIds, (lote) =>
+        admin
+          .from("followup_enrollments")
+          .select("contact_id, next_eval_at")
+          .eq("organization_id", organizationId)
+          // Os status com um toque POR VIR (o `dormente` é a cadência de retorno,
+          // "volte a falar daqui a 28 dias"). STATUS_VIVOS é o predicado do índice
+          // anti-spam e deixa o `dormente` de fora: é outra pergunta.
+          .in("status", [...STATUS_QUE_MORREM])
+          .gt("next_eval_at", nowIso)
+          .in("contact_id", lote),
+      ),
+      buscaEmLotes(contactsForLabels, (lote) =>
+        admin
+          .from("conversations")
+          .select("id, contact_id, assignee_kind")
+          .eq("organization_id", organizationId)
+          .in("contact_id", lote),
+      ),
+      buscaEmLotes(contactsForLabels, (lote) =>
+        admin
+          .from("contacts")
+          .select("id, name, display_name")
+          .eq("organization_id", organizationId)
+          .in("id", lote),
+      ),
+    ]);
+    // "Em voo" decide o balde do negócio: leitura que falhou NÃO é "sem
+    // follow-up", senão um negócio que a IA prometeu retomar entra como
+    // abandono. Nome e conversa são cosméticos e seguem como antes.
+    if (followups.error) throw new Error(`radar_followups_indisponiveis: ${followups.error.message}`);
+    if (enrollments.error) throw new Error(`radar_followups_indisponiveis: ${enrollments.error.message}`);
+
+    for (const f of followups.data) {
+      const prev = followupByContact.get(f.contact_id);
+      if (!prev || f.next_run_at < prev) followupByContact.set(f.contact_id, f.next_run_at);
     }
-  }
-  for (const p of contactsRes.data ?? []) {
-    nameByContact.set(p.id, nomeDoContato(p));
+    for (const e of enrollments.data) {
+      if (!e.next_eval_at) continue;
+      const prev = followupByContact.get(e.contact_id);
+      if (!prev || e.next_eval_at < prev) followupByContact.set(e.contact_id, e.next_eval_at);
+    }
+    for (const c of convs.data) {
+      if (!convByContact.has(c.contact_id)) {
+        convByContact.set(c.contact_id, { id: c.id, assignee_kind: c.assignee_kind ?? null });
+      }
+    }
+    for (const p of contacts.data) {
+      nameByContact.set(p.id, nomeDoContato(p));
+    }
   }
 
   const agenda = await protecaoAgendaSupabase(admin, organizationId, contactIds, now);
@@ -301,15 +328,19 @@ export async function carregaRadarDeRisco(
     const lastActivity = l.last_activity_at ?? l.created_at;
     if (!lastActivity) continue;
     const nextFollowupAt = l.contact_id ? (followupByContact.get(l.contact_id) ?? null) : null;
+    const stageWindow = windowByStage.get(l.stage_id) ?? resolveStageWindow(null);
+    // A shorter stage can be critical before 24 hours. Only an explicit filter may hide it.
+    const minHours = opts.minHours ?? Math.min(RADAR_MIN_HOURS_PADRAO, stageWindow.coldHours);
     const { bucket, hoursSinceActivity, onRadar } = classifyRisk({
       lastActivityAt: new Date(lastActivity),
       now,
       inFlight: nextFollowupAt !== null,
       agenda: l.contact_id ? agenda.get(l.contact_id) : undefined,
-      window: windowByStage.get(l.stage_id) ?? resolveStageWindow(null),
+      window: stageWindow,
     });
     const protection = l.contact_id ? agenda.get(l.contact_id) : undefined;
     if (!onRadar || (hoursSinceActivity < minHours && (!protection || protection.motivo === "sem_compromisso"))) continue;
+    if (opts.pipelineId && bucket !== "em_risco" && bucket !== "critico") continue;
     const conv = l.contact_id ? (convByContact.get(l.contact_id) ?? null) : null;
     counts[bucket] += 1;
     radar.push({
@@ -340,7 +371,47 @@ export async function carregaRadarDeRisco(
     ),
   );
 
-  let demandasVisiveis = semPasso ?? [];
+  const riskItems = {
+    items: radar.slice(0, limit),
+    counts: { critico: counts.critico, em_risco: counts.em_risco, em_voo: counts.em_voo },
+    total: radar.length,
+  };
+  if (opts.pipelineId) {
+    return {
+      ...riskItems,
+      sem_proximo_passo: [],
+      total_sem_proximo_passo: 0,
+      propostas_vencidas_sem_retomada: [],
+      propostas_esperando_revisao: [],
+    };
+  }
+
+  // PASSO 4 do cap. 5 — o Radar passa a conhecer `demandas`. Incremental de
+  // propósito: a lógica de leads acima é COMPARTILHADA com a capacidade que a
+  // IA usa (lib/mcp/tools/retencao.ts), e a tela e o agente têm de dizer a
+  // mesma coisa sobre o mesmo negócio. Reescrevê-la agora arriscaria essa
+  // paridade sem necessidade; acrescentar não arrisca nada.
+  let consultaDeDemandas = admin
+    .from("demandas")
+    .select("id, lead_id, contact_id, aberta_em, origem, contacts(name, display_name), crm_leads!lead_id(nao_comercial_em)")
+    .eq("organization_id", organizationId)
+    .is("fechada_em", null)
+    .is("proximo_passo", null);
+  if (opts.contactId) consultaDeDemandas = consultaDeDemandas.eq("contact_id", opts.contactId);
+  const { data: semPasso, error: demandaError } = await consultaDeDemandas
+    .order("aberta_em", { ascending: true })
+    .limit(SCAN_CAP);
+  if (demandaError) throw new Error(`radar_demandas_failed: ${demandaError.message}`);
+  // #4191 — LISTA AUXILIAR também respeita a classificação: a demanda continua
+  // aberta no banco (o atendimento aconteceu e o histórico fica), mas cobrar
+  // "próximo passo" de um golpe é o mesmo defeito do card no Radar. O negócio
+  // vem pelo join (`lead_id` nullable: demanda sem lead não tem classificação e
+  // fica), numa consulta só — nada de segunda leitura por demanda.
+  let demandasVisiveis = (semPasso ?? []).filter((d) => {
+    const rel = (d as { crm_leads?: unknown }).crm_leads;
+    const negocio = Array.isArray(rel) ? rel[0] : rel;
+    return ehComercial(negocio as { nao_comercial_em?: string | null } | null);
+  });
   // Mesmo corte dos leads: demanda presa a lead de funil arquivado sai.
   // Demanda sem lead não tem funil e fica.
   //
@@ -380,45 +451,29 @@ export async function carregaRadarDeRisco(
     demandasVisiveis = demandasVisiveis.filter((d) => !d.lead_id || !fora.has(d.lead_id as string));
   }
   if (opts.humanRole === "agent" && demandasVisiveis.length) {
-    // Demandas são org-flat. A visibilidade dos candidatos vem das relações sob
+    // Lidas pelo servidor, sem a RLS de quem pede. A visibilidade dos candidatos vem das relações sob
     // RLS, em lote separado do pool de leads frios (que não define autorização).
-    const leadIds = [...new Set(demandasVisiveis.flatMap((d) => (d.lead_id ? [d.lead_id] : [])))];
-    const leadlessIds = demandasVisiveis.filter((d) => !d.lead_id).map((d) => d.id);
+    const leadIds = [...new Set(demandasVisiveis.flatMap(d => d.lead_id ? [d.lead_id] : []))];
+    const leadlessIds = demandasVisiveis.filter(d => !d.lead_id).map(d => d.id);
     const visibleLeads = new Set<string>();
     const visibleLeadless = new Set<string>();
     if (leadIds.length) {
-      const result = await admin
-        .from("crm_leads")
-        .select("id")
-        .eq("organization_id", organizationId)
-        .in("id", leadIds);
+      const result = await admin.from("crm_leads").select("id").eq("organization_id", organizationId).in("id", leadIds);
       if (result.error) throw new Error("radar_scope_leads_failed");
       for (const lead of result.data ?? []) visibleLeads.add(lead.id);
     }
     if (leadlessIds.length) {
-      const links = await admin
-        .from("demanda_conversas")
-        .select("demanda_id,conversation_id")
-        .eq("organization_id", organizationId)
-        .in("demanda_id", leadlessIds);
+      const links = await admin.from("demanda_conversas").select("demanda_id,conversation_id").eq("organization_id", organizationId).in("demanda_id", leadlessIds);
       if (links.error) throw new Error("radar_scope_links_failed");
-      const ids = [...new Set((links.data ?? []).map((link) => link.conversation_id))];
+      const ids = [...new Set((links.data ?? []).map(link => link.conversation_id))];
       if (ids.length) {
-        const convs = await admin
-          .from("conversations")
-          .select("id")
-          .eq("organization_id", organizationId)
-          .in("id", ids);
+        const convs = await admin.from("conversations").select("id").eq("organization_id", organizationId).in("id", ids);
         if (convs.error) throw new Error("radar_scope_conversations_failed");
-        const visible = new Set((convs.data ?? []).map((c) => c.id));
-        for (const link of links.data ?? []) {
-          if (visible.has(link.conversation_id)) visibleLeadless.add(link.demanda_id);
-        }
+        const visible = new Set((convs.data ?? []).map(c => c.id));
+        for (const link of links.data ?? []) if (visible.has(link.conversation_id)) visibleLeadless.add(link.demanda_id);
       }
     }
-    demandasVisiveis = demandasVisiveis.filter((d) =>
-      d.lead_id ? visibleLeads.has(d.lead_id) : visibleLeadless.has(d.id),
-    );
+    demandasVisiveis = demandasVisiveis.filter(d => d.lead_id ? visibleLeads.has(d.lead_id) : visibleLeadless.has(d.id));
   }
 
   // #2035 (Parte 1) — o deep-link do item. A conversa VIGENTE da demanda sai
@@ -526,13 +581,30 @@ export async function carregaRadarDeRisco(
   // Com `contactId` (turno do agente), o negócio da proposta também tem de ser
   // do contato: a proposta guarda o contato de quando foi feita, e o negócio
   // pode ter mudado de dono depois. Mesmo cruzamento de `leadsValidos` acima.
-  const rascunhosEsperando = (todasAsPropostas ?? []).filter(
-    (p) =>
-      p.status === "rascunho" &&
-      p.lead_id != null &&
-      comAvisoAberto.has(p.id as string) &&
-      (!opts.contactId || leadsValidos.has(p.lead_id as string)),
+  const candidatosARevisao = (todasAsPropostas ?? []).filter(
+    (p) => p.status === "rascunho" && p.lead_id != null && comAvisoAberto.has(p.id as string),
   );
+  // `rows` é cortado em SCAN_CAP pelos negócios mais PARADOS: o negócio recém-
+  // ativo de uma org com mais de 500 abertos não está nele. Fora de `rows` não
+  // quer dizer encerrado — confirma no banco, com o mesmo corte de `rows`.
+  const negociosAbertosDaRevisao = new Set(leadsValidos);
+  const leadsAConfirmar = [
+    ...new Set(candidatosARevisao.map((p) => p.lead_id as string).filter((id) => !leadsValidos.has(id))),
+  ];
+  if (leadsAConfirmar.length > 0) {
+    let consulta = admin
+      .from("crm_leads")
+      .select("id")
+      .eq("organization_id", organizationId)
+      .eq("status", "open")
+      .in("id", leadsAConfirmar);
+    if (funisArquivados.length > 0) consulta = consulta.not("pipeline_id", "in", `(${funisArquivados.join(",")})`);
+    if (opts.contactId) consulta = consulta.eq("contact_id", opts.contactId);
+    const { data: abertos, error: abertosErr } = await consulta;
+    if (abertosErr) throw new Error(`radar_revisao_leads_failed: ${abertosErr.message}`);
+    for (const l of abertos ?? []) negociosAbertosDaRevisao.add(l.id as string);
+  }
+  const rascunhosEsperando = candidatosARevisao.filter((p) => negociosAbertosDaRevisao.has(p.lead_id as string));
   const nomePorContato = new Map<string, string | null>(nameByContact);
   const contatosFaltando = [
     ...new Set(
@@ -561,9 +633,7 @@ export async function carregaRadarDeRisco(
   }));
 
   return {
-    items: radar.slice(0, limit),
-    counts: { critico: counts.critico, em_risco: counts.em_risco, em_voo: counts.em_voo },
-    total: radar.length,
+    ...riskItems,
     sem_proximo_passo: semProximoPasso.slice(0, limit),
     total_sem_proximo_passo: semProximoPasso.length,
     propostas_vencidas_sem_retomada,

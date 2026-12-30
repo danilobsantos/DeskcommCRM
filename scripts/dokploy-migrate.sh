@@ -82,6 +82,22 @@ if [ "$STALE_9003" = "9003_agenda_profissionais_externos" ]; then
   psql "$DB_URL" -c "DELETE FROM supabase_migrations.schema_migrations WHERE version = '20260907120000';" >/dev/null
 fi
 
+# 2c. A 9021 antiga dividia o carimbo 20261021000000 com a 0693 upstream.
+# Move apenas o carimbo identificado como 9021 para liberar a 0693. As outras
+# migrations renumeradas reaplicam suas operações idempotentes na nova versão.
+STAMP_9021=$(psql "$DB_URL" -t -A -c "SELECT name FROM supabase_migrations.schema_migrations WHERE version = '20261021000000';")
+case "$STAMP_9021" in
+  9021_rls_set_based_inbox)
+    psql "$DB_URL" -v ON_ERROR_STOP=1 -c "UPDATE supabase_migrations.schema_migrations SET version = '20261230054214', name = '9850_rls_set_based_inbox' WHERE version = '20261021000000' AND name = '9021_rls_set_based_inbox';" >/dev/null
+    ;;
+  0693_motivo_verificacao_manual|"")
+    ;;
+  *)
+    echo "❌ [db-migrate] Carimbo inesperado em 20261021000000: '$STAMP_9021'. Não vou escolher qual migration já rodou."
+    exit 1
+    ;;
+esac
+
 # 3. Busca lista de versões já aplicadas no banco
 APPLIED=$(psql "$DB_URL" -t -A -c "SELECT version FROM supabase_migrations.schema_migrations;")
 

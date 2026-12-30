@@ -24,6 +24,7 @@ const ORG = { orgId: "org-1", name: "Clínica", role: "admin", cliente_pela_agen
 const USER = { id: "u-1", is_platform_admin: false, support: null };
 
 vi.mock("@/hooks/auth/AuthProvider", () => ({
+  useUser: () => ({ id: "eu-1" }),
   useActiveOrg: () => ({ ...ORG, cliente_pela_agenda: ligada }),
   usePermission: () => true,
   useAuth: () => ({ user: USER, activeOrg: { ...ORG, cliente_pela_agenda: ligada } }),
@@ -56,6 +57,10 @@ vi.mock("@/hooks/pipelines/usePipelines", () => ({
   useCriarFunil: () => ({ isPending: false, mutate: vi.fn() }),
   useEditarFunil: () => ({ isPending: false, mutate: vi.fn() }),
   useArquivarFunil: () => ({ isPending: false, mutate: vi.fn() }),
+  // #4802 (item 3) — `_client` monta `TransferirNegocios`, que lê estes três.
+  useNegociosDoFunil: () => ({ negocios: 0, carregando: false, erro: null }),
+  useEtapasDoFunil: () => ({ etapas: [], carregando: false }),
+  useMoverNegociosDoFunil: () => ({ mutate: vi.fn(), isPending: false }),
 }));
 vi.mock("@/app/app/kanban/_components/ImportarLeads", () => ({ ImportarLeads: () => null }));
 
@@ -67,7 +72,7 @@ const CONTATO = {
   email: null,
   email_normalized: null,
   phone_number: null,
-  cpf_hash: null,
+  cpf_available: false,
   birthdate: null,
   is_blocked: false,
   is_personal: false,

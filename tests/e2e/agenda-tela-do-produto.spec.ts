@@ -1,4 +1,4 @@
-import { expect, test, type Page } from "./helpers/test";
+import { esperarARevelacaoNasCargas, expect, test, type Page } from "./helpers/test";
 
 import { lerCreds, loginComoAdmin } from "./helpers/login-admin";
 import { partesNoFuso } from "../../lib/agenda/fuso";
@@ -32,6 +32,7 @@ test.describe("a Agenda como o dono do produto a usa", () => {
   test.beforeAll(async ({ browser }) => {
     test.setTimeout(240_000);
     page = await browser.newPage();
+    esperarARevelacaoNasCargas(page);
     await loginComoAdmin(page, lerCreds());
   });
 
@@ -48,14 +49,22 @@ test.describe("a Agenda como o dono do produto a usa", () => {
     await item.click();
 
     await expect(page).toHaveURL(/\/app\/agenda/, { timeout: ESPERA });
-    await expect(page.getByTestId("tela-agenda")).toBeVisible();
+    // Escopado no `<main>` porque o CLIQUE escapa da espera da revelação, que só
+    // embrulha goto/reload/goBack/goForward (`helpers/test.ts`). Medido no run
+    // 50608182233 da `main` (antes de 2026-12-20, quando /app ainda respondia
+    // 200): o `goto("/app")` volta, a página se redireciona
+    // para `/app/inbox` por carga de documento, o clique cai nela antes da
+    // hidratação e vira navegação NATIVA para `/app/agenda` — com streaming e a
+    // cópia do servidor ainda em `<div hidden id="S:1">`, fora do `<main>`.
+    // Sem escopo, o `getByTestId` acha as duas e reprova por strict mode.
+    await expect(page.getByRole("main").getByTestId("tela-agenda")).toBeVisible();
     // `exact` NÃO é adorno aqui, e a linha do link acima já sabia disso. Sem ele
     // o nome casa por substring e o estado VAZIO da agenda ("Sua agenda está
     // livre esta semana") vira um segundo heading — dois elementos, strict mode,
     // vermelho. E o estado vazio é justamente o da INSTALAÇÃO FRESCA: esta spec
     // passava só porque outra spec deixava agendamentos no banco antes dela.
     // Medido nas duas direções: com 3 linhas passa, com 0 linhas falha.
-    await expect(page.getByRole("heading", { name: "Agenda", exact: true })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Agendamentos", exact: true })).toBeVisible();
   });
 
   test("as pessoas da equipe são REAIS — o filtro deixou de ser invisível", async () => {

@@ -31,6 +31,7 @@ import { useT } from "@/hooks/i18n/useT";
 import { PencilSimple, Plus, PlugsConnected, Trash } from "@/lib/ui/icons";
 
 import { FormularioDeConexao } from "./FormularioDeConexao";
+import { AvisoDoTeste } from "./AvisoDoTeste";
 
 interface Props {
   initialData: ConexaoExternaRow[];
@@ -83,16 +84,19 @@ export function ListaDeConexoes({ initialData, canWrite }: Props) {
   const [formAberto, setFormAberto] = useState(false);
   const [emEdicao, setEmEdicao] = useState<ConexaoExternaRow | null>(null);
   const [paraRemover, setParaRemover] = useState<ConexaoExternaRow | null>(null);
-  const [testando, setTestando] = useState<string | null>(null);
+  const [testesEmAndamento, setTestesEmAndamento] = useState<ReadonlySet<string>>(() => new Set());
 
   const conexoes = data ?? [];
 
   async function testar(conexao: ConexaoExternaRow) {
-    setTestando(conexao.id);
+    setTestesEmAndamento((atuais) => new Set(atuais).add(conexao.id));
     try {
       const resultado = await testarConexao(conexao.id);
       if (resultado.ok) {
         toast.success(t("Conexão bem-sucedida."));
+        if (resultado.aviso) {
+          toast.warning(t("O teste passou, mas há um aviso sobre o usuário deste banco. Veja no cartão da conexão."));
+        }
         if (canWrite && conexao.source_mode === "list" && conexao.sources_count === 0) {
           // Conexão nova que acabou de passar no teste: o passo que falta é escolher o que o assistente lê.
           router.push(`/app/integracao-dados/${conexao.id}?fontes=1`);
@@ -104,7 +108,11 @@ export function ListaDeConexoes({ initialData, canWrite }: Props) {
     } catch (err) {
       showApiError(err);
     } finally {
-      setTestando(null);
+      setTestesEmAndamento((atuais) => {
+        const restantes = new Set(atuais);
+        restantes.delete(conexao.id);
+        return restantes;
+      });
     }
   }
 
@@ -139,7 +147,7 @@ export function ListaDeConexoes({ initialData, canWrite }: Props) {
           <h2 className="font-medium">{t("Nenhum banco externo conectado ainda")}</h2>
           <p className="max-w-md text-sm text-muted-foreground">
             {t(
-              "Quando o seu outro sistema escreve num PostgreSQL, conecte-o aqui e o agente passa a responder com esses dados — pedido, assinatura, matrícula, saldo.",
+              "Quando o seu outro sistema guarda os dados num banco PostgreSQL ou MySQL, conecte-o aqui e o agente passa a responder com esses dados — pedido, assinatura, matrícula, saldo.",
             )}
           </p>
           {canWrite && (
@@ -181,6 +189,9 @@ export function ListaDeConexoes({ initialData, canWrite }: Props) {
                   {conexao.label}
                 </Link>
                 <EstadoDaConexao conexao={conexao} />
+                <Badge variant="outline">
+                  {conexao.db_type === "mysql" ? "MySQL" : conexao.db_type === "oracle" ? "Oracle" : "PostgreSQL"}
+                </Badge>
               </div>
               <p className="truncate text-sm text-muted-foreground">
                 {conexao.host}:{conexao.port}/{conexao.database_name} · {conexao.username}
@@ -188,6 +199,7 @@ export function ListaDeConexoes({ initialData, canWrite }: Props) {
               {conexao.last_test_ok === false && conexao.last_test_error && (
                 <p className="truncate text-xs text-destructive">{conexao.last_test_error}</p>
               )}
+              <AvisoDoTeste aviso={conexao.last_test_aviso} />
               <ResumoDasFontes conexao={conexao} canWrite={canWrite} />
               {!conexao.customer_key_column && (
                 <p className="text-xs text-amber-700 dark:text-amber-400">
@@ -205,20 +217,27 @@ export function ListaDeConexoes({ initialData, canWrite }: Props) {
               <Button
                 variant="ghost"
                 size="sm"
-                disabled={testando === conexao.id}
+                disabled={testesEmAndamento.has(conexao.id)}
                 onClick={() => testar(conexao)}
               >
-                {testando === conexao.id ? t("Testando…") : t("Testar")}
+                {testesEmAndamento.has(conexao.id) ? t("Testando…") : t("Testar")}
               </Button>
               {canWrite && (
                 <>
-                  <Button variant="ghost" size="icon" aria-label={t("Editar")} onClick={() => abrirEdicao(conexao)}>
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    aria-label={t("Editar")}
+                    title={t("Editar")}
+                    onClick={() => abrirEdicao(conexao)}
+                  >
                     <PencilSimple size={16} aria-hidden />
                   </Button>
                   <Button
                     variant="ghost"
                     size="icon"
                     aria-label={t("Remover")}
+                    title={t("Remover")}
                     onClick={() => setParaRemover(conexao)}
                   >
                     <Trash size={16} aria-hidden />

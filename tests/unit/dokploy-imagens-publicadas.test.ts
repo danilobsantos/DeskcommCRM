@@ -5,7 +5,7 @@ const compose = readFileSync("docker-compose.dokploy.yml", "utf8");
 const workflow = readFileSync(".github/workflows/publish-image.yml", "utf8");
 
 describe("imagens que o Dokploy instala", () => {
-  it("as três imagens do compose são exatamente as publicadas pelo CI", () => {
+  it("as imagens obrigatórias do compose são publicadas pelo CI", () => {
     const publicadas = [...workflow.split("  build-and-push:")[1]!
       .split("  imagem-do-app-sobe:")[0]!.matchAll(/^\s+- name: (conecta-[\w-]+)$/gm)]
       .map((m) => m[1]);
@@ -13,10 +13,13 @@ describe("imagens que o Dokploy instala", () => {
       .map((m) => m[1]);
 
     expect(instaladas.sort()).toEqual(["conecta-app", "conecta-scheduler", "conecta-worker"]);
-    expect(publicadas.sort()).toEqual(instaladas);
+    expect(publicadas.sort()).toEqual(expect.arrayContaining(instaladas));
+    expect(publicadas).toContain("conecta-voice-agent");
     expect(workflow).toContain("file: Dockerfile.worker");
     expect(workflow).toContain("file: Dockerfile.scheduler");
     expect(workflow).toContain("scripts/sonda-do-laco-de-event-log.ts");
-    expect(workflow).toContain("docker exec cron-smoke grep -q 'api/v1/cron/event-log-drain'");
+    expect(workflow).toContain("conecta-voice-agent");
+    expect(workflow).toContain("docker exec sched sh -lc");
+    expect(workflow).toContain("api/v1/cron/event-log-drain");
   });
 });

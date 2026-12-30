@@ -31,7 +31,11 @@ vi.mock("@/lib/event-log/dispatcher", () => ({
   dispatchEvent: (row: unknown) => dispatch(row),
 }));
 
-import { DETALHE_TECNICO, IA_QUE_NAO_RESPONDEU } from "@/lib/event-log/aviso-de-evento-morto";
+import {
+  DETALHE_TECNICO,
+  IA_QUE_NAO_RESPONDEU,
+  MENSAGEM_DO_NUMERO_OFICIAL_INTERROMPIDA,
+} from "@/lib/event-log/aviso-de-evento-morto";
 import { drainEventLog } from "@/lib/event-log/drain";
 
 interface Chamada {
@@ -40,11 +44,26 @@ interface Chamada {
   payload?: Record<string, unknown>;
   filtros: Array<[string, string, unknown]>;
 }
+type Filtro = (linha: Record<string, unknown>) => boolean;
 
-/**
- * Dublê que REGISTRA o que foi pedido. Devolve linhas só para o `select` do
- * dreno; os `update` devolvem o que o código precisa para seguir.
- */
+function antesDe(valor: unknown, limite: unknown, inclusivo = false): boolean {
+  if (valor === null || valor === undefined || limite === null || limite === undefined) return false;
+  const instante = Date.parse(String(valor));
+  const teto = Date.parse(String(limite));
+  return Number.isFinite(instante) && Number.isFinite(teto) && (inclusivo ? instante <= teto : instante < teto);
+}
+
+function filtroOr(expr: string): Filtro {
+  return (linha) =>
+    expr.split(",").some((parte) => {
+      const [, coluna, operador, valor] = parte.match(/^([^.]+)\.(is|lte)\.(.*)$/) ?? [];
+      if (operador === "is" && valor === "null") return linha[coluna!] === null;
+      if (operador === "lte") return antesDe(linha[coluna!], valor, true);
+      throw new Error(`or não suportado: ${expr}`);
+    });
+}
+
+/** Dublê que registra chamadas e aplica todos os predicados antes de atualizar linhas. */
 function dublarAdmin(
   linhas: Array<Record<string, unknown>>,
   /**
@@ -59,14 +78,16 @@ function dublarAdmin(
   presos: Array<Record<string, unknown>> = [],
 ) {
   const chamadas: Chamada[] = [];
+  const eventos = [...linhas, ...presos].map((linha) => structuredClone(linha));
 
   function cadeia(tabela: string) {
     const registro: Chamada = { tabela, op: "select", filtros: [] };
-    let ehUpdateDeReclamacao = false;
-    let ehClaim = false;
+    const filtros: Filtro[] = [];
+    let colunas: string | null = null;
 
     const self: Record<string, unknown> = {
-      select: () => {
+      select: (c: string) => {
+        colunas = c;
         // `.select()` depois de `.update()` é o retorno do update, não uma
         // consulta nova: não sobrescreve a operação registrada.
         if (registro.op === "select") chamadas.push(registro);
@@ -76,28 +97,41 @@ function dublarAdmin(
         registro.op = "update";
         registro.payload = payload;
         chamadas.push(registro);
-        ehUpdateDeReclamacao = payload.attempts !== undefined && payload.last_error !== undefined;
-        ehClaim = payload.status === "processing";
         return self;
       },
       eq: (c: string, v: unknown) => {
         registro.filtros.push(["eq", c, v]);
+        filtros.push((linha) => linha[c] !== null && linha[c] !== undefined && linha[c] === v);
         return self;
       },
       neq: (c: string, v: unknown) => {
         registro.filtros.push(["neq", c, v]);
+        filtros.push((linha) => linha[c] !== null && linha[c] !== undefined && linha[c] !== v);
+        return self;
+      },
+      is: (c: string, v: unknown) => {
+        registro.filtros.push(["is", c, v]);
+        filtros.push((linha) => linha[c] === v);
         return self;
       },
       lt: (c: string, v: unknown) => {
         registro.filtros.push(["lt", c, v]);
+        filtros.push((linha) => antesDe(linha[c], v));
         return self;
       },
-      or: (v: unknown) => {
+      lte: (c: string, v: unknown) => {
+        registro.filtros.push(["lte", c, v]);
+        filtros.push((linha) => antesDe(linha[c], v, true));
+        return self;
+      },
+      or: (v: string) => {
         registro.filtros.push(["or", "", v]);
+        filtros.push(filtroOr(v));
         return self;
       },
-      in: (c: string, v: unknown) => {
+      in: (c: string, v: unknown[]) => {
         registro.filtros.push(["in", c, v]);
+        filtros.push((linha) => v.includes(linha[c]));
         return self;
       },
       insert: (payload: Record<string, unknown>) => {
@@ -106,7 +140,10 @@ function dublarAdmin(
         chamadas.push(registro);
         return self;
       },
-      order: () => self,
+      order: (c: string, o: { ascending: boolean }) => {
+        registro.filtros.push(["order", c, o]);
+        return self;
+      },
       limit: () => self,
       maybeSingle: () => self,
       then: (resolve: (r: unknown) => void) => {
@@ -114,12 +151,21 @@ function dublarAdmin(
           resolve({ error: null });
           return;
         }
+        if (tabela === "organizations") {
+          resolve({ data: [{ id: "org-1", status: "active" }], error: null });
+          return;
+        }
         if (registro.op === "update") {
-          // A reclamação de órfão devolve a linha que tocou (o guarda
-          // `status = 'processing'` só falha para quem já foi reclamado por
-          // outra instância); o claim devolve a linha.
-          const id = registro.filtros.find(([tipo, col]) => tipo === "eq" && col === "id")?.[2];
-          resolve({ data: ehClaim || ehUpdateDeReclamacao ? [{ id: id ?? "e1" }] : [{ id: "e1" }] });
+          const tocadas = eventos.filter((linha) => filtros.every((filtro) => filtro(linha)));
+          for (const linha of tocadas) Object.assign(linha, registro.payload);
+          resolve({
+            data: tocadas.map((linha) =>
+              colunas
+                ? Object.fromEntries(colunas.split(",").map((coluna) => [coluna.trim(), linha[coluna.trim()]]))
+                : linha,
+            ),
+            error: null,
+          });
           return;
         }
         // A Central responde pelo que ELA tem — devolver `linhas` aqui faria o
@@ -132,10 +178,7 @@ function dublarAdmin(
           });
           return;
         }
-        const pedePresos = registro.filtros.some(
-          ([tipo, col, val]) => tipo === "eq" && col === "status" && val === "processing",
-        );
-        resolve({ data: pedePresos ? presos : linhas, error: null });
+        resolve({ data: eventos.filter((linha) => filtros.every((filtro) => filtro(linha))), error: null });
       },
     };
     return self;
@@ -155,6 +198,9 @@ const LINHA = {
   consumed_by: [],
   attempts: 0,
   created_at: new Date().toISOString(),
+  updated_at: new Date().toISOString(),
+  status: "pending",
+  next_attempt_at: null,
 };
 
 beforeEach(() => {
@@ -164,7 +210,21 @@ beforeEach(() => {
 });
 
 describe("drainEventLog — evento preso volta para a fila, e a volta conta", () => {
-  const PRESO = { id: "p1", organization_id: "org-1", event_type: "knowledge_source.updated", attempts: 0 };
+  const PRESO = {
+    id: "p1",
+    organization_id: "org-1",
+    event_type: "knowledge_source.updated",
+    entity_kind: "ai_knowledge_source",
+    entity_id: "ks-preso",
+    attempts: 0,
+    status: "processing",
+    next_attempt_at: null,
+    payload: {},
+    metadata: {},
+    consumed_by: [],
+    created_at: new Date(Date.now() - 15 * 60_000).toISOString(),
+    updated_at: new Date(Date.now() - 15 * 60_000).toISOString(),
+  };
 
   function reclamacoes(chamadas: Chamada[]) {
     return chamadas.filter(
@@ -273,6 +333,42 @@ describe("drainEventLog — evento preso volta para a fila, e a volta conta", ()
     );
     expect(iReclama).toBeGreaterThanOrEqual(0);
     expect(iSeleciona).toBeGreaterThan(iReclama);
+  });
+
+  it("varredura desligada num tick não deixa o preso fora da fila para sempre (#3693)", async () => {
+    // O laço do worker passou a varrer `processing` no MÁXIMO 1×/min: a consulta
+    // procura linhas de 10 min atrás, e repeti-la a cada 2s era tráfego ao
+    // PostgREST sem chance de achar nada novo. O risco do atalho é o oposto —
+    // o evento preso nunca mais ser procurado. Este caso mede os dois lados.
+    dispatch.mockResolvedValue([{ consumer_key: "k", status: "ok" }]);
+
+    function buscaDeProcessing(chamadas: Chamada[]) {
+      return chamadas.filter(
+        (c) =>
+          c.tabela === "event_log" &&
+          c.op === "select" &&
+          c.filtros.some(([tipo, col, val]) => tipo === "eq" && col === "status" && val === "processing"),
+      );
+    }
+
+    const semVarredura = dublarAdmin([], null, [PRESO]);
+    const resumo = await drainEventLog(semVarredura.admin as never, { varrerPresos: false });
+
+    expect(
+      buscaDeProcessing(semVarredura.chamadas),
+      "o tick que pulou a varredura consultou `processing` mesmo assim",
+    ).toHaveLength(0);
+    expect(reclamacoes(semVarredura.chamadas)).toHaveLength(0);
+    expect(resumo.dead).toBe(0);
+
+    // O tick seguinte, com a varredura de volta (o default é varrer), recupera o
+    // MESMO evento — varredura menos frequente é atraso, não abandono.
+    const depois = dublarAdmin([], null, [PRESO]);
+    await drainEventLog(depois.admin as never);
+
+    const [volta] = reclamacoes(depois.chamadas);
+    expect(volta, "o preso nunca mais foi procurado depois de um tick sem varredura").toBeDefined();
+    expect(volta!.filtros).toContainEqual(["eq", "id", "p1"]);
   });
 
   it("sem evento preso, nada é reclamado (controle)", async () => {
@@ -412,6 +508,27 @@ describe("drainEventLog — evento morto abre aviso na Central", () => {
     expect(String(aviso!.payload?.title)).not.toContain(MORIBUNDO.event_type);
     expect(String(aviso!.payload?.body)).toContain(MORIBUNDO.event_type);
     expect(String(aviso!.payload?.body)).toContain("abre o seu próprio");
+  });
+
+  it("o aviso aberto da mensagem do número oficial interrompida NÃO cala o de outro processamento (#6301)", async () => {
+    // Mesmo molde do caso da IA: a Central tem aberto só o aviso da entrega da
+    // Meta que caiu no meio. Sem excluir esse título, a morte da mídia some.
+    dispatch.mockResolvedValue([{ consumer_key: "media-derive.v1", status: "error", detail: "timeout" }]);
+    const soOAvisoDaInterrompidaAberto = (feitas: Chamada[]) => {
+      const consulta = [...feitas]
+        .reverse()
+        .find((c) => c.tabela === "agent_inbox_items" && c.op === "select");
+      const exclui = consulta?.filtros.some(
+        ([op, coluna, valor]) =>
+          op === "neq" && coluna === "title" && valor === MENSAGEM_DO_NUMERO_OFICIAL_INTERROMPIDA.titulo,
+      );
+      return exclui ? null : { id: "aviso-da-interrompida" };
+    };
+    const { admin, chamadas } = dublarAdmin([MORIBUNDO], soOAvisoDaInterrompidaAberto);
+
+    await drainEventLog(admin as never);
+
+    expect(avisos(chamadas), "o aviso da mensagem interrompida engoliu a morte de outro processamento").toHaveLength(1);
   });
 
   it("mil eventos mortos na mesma rodada abrem UM aviso, não mil", async () => {

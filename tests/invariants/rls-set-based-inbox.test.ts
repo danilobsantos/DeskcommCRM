@@ -27,14 +27,17 @@ import { sql } from "./gov-helpers";
  */
 
 const POLICIES = [
-  ["conversations", "conversations_select"],
   ["conversations", "conversations_agent_insert"],
   ["conversations", "conversations_agent_update"],
   ["conversations", "conversations_agent_delete"],
   ["calendar_appointments", "calendar_appointments_select"],
   ["calendar_appointments", "calendar_appointments_write"],
+  ["calendar_appointments", "calendar_appointments_insert"],
+  ["calendar_appointments", "calendar_appointments_delete"],
   ["crm_tasks", "crm_tasks_select"],
   ["crm_tasks", "crm_tasks_write"],
+  ["crm_tasks", "crm_tasks_insert"],
+  ["crm_tasks", "crm_tasks_delete"],
 ] as const;
 
 /** `qual` + `with_check` da policy viva, direto do catálogo — não do arquivo. */
@@ -55,7 +58,7 @@ const POR_LINHA =
   /fn_can_view_(conversation|appointment|task)|fn_role_at_least\s*\(\s*organization_id|fn_colegas_podem_mexer_na_agenda\s*\(\s*organization_id/;
 
 describe("RLS set-based — inbox, agenda e tarefas", () => {
-  it("CONTROLE: as oito policies existem e citam um conjunto `fn_orgs_`", () => {
+  it("CONTROLE: as policies de leitura/escrita existentes citam um conjunto `fn_orgs_`", () => {
     for (const [tabela, policy] of POLICIES) {
       const expr = expressao(tabela, policy);
       expect(expr, `${tabela}.${policy} não usa conjunto`).toMatch(/fn_orgs_/);
@@ -75,10 +78,12 @@ describe("RLS set-based — inbox, agenda e tarefas", () => {
     ).toEqual([]);
   });
 
-  it("a leitura de conversas usa o total e o próprio/sem-dono", () => {
+  it("a leitura de conversas mantém o escopo, participantes e setores", () => {
     const expr = expressao("conversations", "conversations_select");
-    expect(expr).toContain("fn_orgs_visao_total");
-    expect(expr).toContain("fn_orgs_visao_propria_nao_atribuida");
+    expect(expr).toContain("fn_conversation_scope");
+    expect(expr).toContain("fn_conversation_sector_scope");
+    expect(expr).toContain("conversation_participants");
+    expect(expr).not.toMatch(/fn_can_view_conversation/);
   });
 
   it("a leitura da agenda e das tarefas usa o total da agenda (a opção #978 entra nele)", () => {

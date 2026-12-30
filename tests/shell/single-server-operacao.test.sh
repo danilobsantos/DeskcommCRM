@@ -12,7 +12,8 @@
 # precisa do daemon) e é pulado, dizendo, onde ele não existe.
 set -uo pipefail
 unset COMPOSE_PROJECT_NAME SINGLE_SERVER PSQL_DOCKER_NETWORK REVERSE_PROXY \
-  SMTP_HOST SMTP_PORT SMTP_USERNAME SMTP_PASSWORD SMTP_FROM_EMAIL SMTP_FROM_NAME
+  SMTP_HOST SMTP_PORT SMTP_USERNAME SMTP_PASSWORD SMTP_FROM_EMAIL SMTP_FROM_NAME \
+  RESEND_API_KEY RESEND_FROM_EMAIL
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 KIT_DIR="$ROOT/hostgator-setup-kit"
@@ -40,6 +41,13 @@ mkdir -p "$WORK/bin" "$FLAGS"
   cat <<'STUB'
 printf '%s\n' "$*" >> "$DUBLE_LOG"
 case " $* " in
+  *" compose "*" exec -T app node "*)
+    # O Node do app abre o envelope da Resend: o que chega pela entrada fica
+    # gravado para o teste conferir que o segredo NÃO foi pela linha de comando.
+    cat > "$FLAGS/envelope"
+    [ -f "$FLAGS/envelope-falha" ] && exit 1
+    printf '%s' "${NODE_ABRE:-}"; exit 0 ;;
+  *" compose config --services "*) printf 'db\nauth\nrest\nrealtime\nstudio\nstorage\n'; exit 0 ;;
   *" compose "*)
     printf 'COMPOSE pwd=%s projeto=%s smtp_host=%s\n' "$PWD" \
       "${COMPOSE_PROJECT_NAME-<ausente>}" "${SMTP_HOST-<ausente>}" >> "$DUBLE_LOG"
@@ -55,14 +63,24 @@ case " $* " in
     case " $* " in
       *platform_smtp_settings*) printf '%b' "${PSQL_SMTP:-}" ;;
       *signup_mode*) printf '%b' "${PSQL_SIGNUP:-}" ;;
+      *fn_limite_de_tentativas_do_auth*)
+        [ "${PSQL_LIMITE:-}" = falha ] && exit 2
+        printf '%b' "${PSQL_LIMITE:-}" ;;
+      *platform_config*) printf '%b' "${PSQL_RESEND:-}" ;;
       # a checagem do restore.sh conta as tabelas de public antes de pedir a
       # confirmação; a instalação simulada aqui está vazia, então 0
       *" pg_tables"*) printf '0\n' ;;
+      # A CONFERÊNCIA do resultado (#2381, reescrita de 16/10): o restore.sh
+      # identifica as duas consultas dela por estes marcadores no SQL. O banco
+      # simulado TEM a tabela do dump, com as linhas que o COPY declara — é o
+      # restore que entrou mesmo, e a conferência fecha.
+      *"/*conf-tabelas*/"*) printf 'public.contacts\n' ;;
+      *"/*conf-linhas*/"*)  printf 'public.contacts|1\n' ;;
       *" pg_dump "*) echo "-- dump" ;;
       *" tar czf - "*)
         # o snapshot sai pela saída padrão; quem grava o arquivo é o host
-        [ "${STORAGE_FALHA:-0}" = "1" ] && case " $* " in *volumes/storage:*) printf 'cortado'; exit 1;; esac
-        printf 'tgz' ;;
+        [ "${STORAGE_FALHA:-0}" = "1" ] && case " $* " in *volumes/storage*) printf 'cortado'; exit 1;; esac
+        tar czf - -T /dev/null ;;
     esac ;;
 esac
 exit 0
@@ -75,10 +93,21 @@ kit() {  # kit <código bash> — roda com o _common.sh carregado, numa subshell
   bash -c 'KIT_DIR="$1"; . "$KIT_DIR/_common.sh"; shift; eval "$1"' _ "$KIT_DIR" "$@"
 }
 
+# O dump de mentira do restore: uma tabela de public com as linhas que o bloco
+# COPY declara. É contra essas contagens que a conferência do resultado do
+# restore.sh mede (#2381, reescrita de 16/10) — um dump sem COPY não tem como
+# ser conferido, e o restore falha fechado.
+dump_de_mentira() {
+  { printf '%s\n' 'CREATE TABLE public.contacts (' '  id uuid NOT NULL PRIMARY KEY' ');' \
+    'COPY public.contacts (id) FROM stdin;' \
+    '11111111-1111-1111-1111-111111111111' \
+    '\.'; } | gzip > "$1"
+}
+
 # Uma instalação single-server falsa, com o que o install-single-server.sh deixa.
 PROJ="$WORK/root/DeskcommCRM"
 SB="$PROJ/.runtime/supabase"
-mkdir -p "$SB/volumes/storage" "$PROJ/backups"
+mkdir -p "$SB/volumes/storage" "$PROJ/backups" "$PROJ/supabase"; touch "$PROJ/supabase/baseline.sql"
 touch "$PROJ/docker-compose.prod.yml" "$SB/docker-compose.yml"
 env_sb_inicial() {
   printf '%s\n' 'COMPOSE_FILE=docker-compose.yml:docker-compose.deskcomm.yml' \
@@ -108,7 +137,7 @@ check "pausa do banco segue achando o Supabase próprio pelos nomes de sempre" \
     kit 'supabase_local_containers' | tr '\n' ' ')" 'supabase-rest realtime-dev.supabase-realtime supabase-studio '
 
 APROJ="$WORK/root/comum/DeskcommCRM"
-mkdir -p "$APROJ"; touch "$APROJ/docker-compose.prod.yml"
+mkdir -p "$APROJ/supabase"; touch "$APROJ/docker-compose.prod.yml" "$APROJ/supabase/baseline.sql"
 printf '%s\n' 'SUPABASE_DB_URL="postgresql://postgres:x@db.exemplo.supabase.co:5432/postgres"' \
   'NEXT_PUBLIC_SUPABASE_URL="https://exemplo.supabase.co"' > "$APROJ/.env"
 : > "$LOG"
@@ -159,7 +188,7 @@ check "pipe do dump que falha reprova o backup" test "$rc" -ne 0
 check "e diz que o dump falhou no meio" contem "$WORK/bk-pipe-falhou.out" "falhou no meio"
 check "e não deixa o arquivo cortado (nem o .parcial) na pasta" \
   bash -c "! ls '$APROJ'/backups/db-*.sql.gz >/dev/null 2>&1 && ! ls '$APROJ'/backups/.db-*.parcial >/dev/null 2>&1"
-printf 'x' | gzip > "$APROJ/backups/db-20260922-030000.sql.gz"
+dump_de_mentira "$APROJ/backups/db-20260922-030000.sql.gz"
 : > "$LOG"
 (cd "$APROJ" && printf 'RESTAURAR\n' | bash "$KIT_DIR/restore.sh" backups/db-20260922-030000.sql.gz) > "$WORK/rs-comum.out" 2>&1; rc=$?
 check "restore.sh comum termina bem" test "$rc" -eq 0
@@ -253,7 +282,8 @@ echo "(b) backup e restore levam os anexos:"
 : > "$LOG"
 (cd "$PROJ" && bash "$KIT_DIR/backup.sh") > "$WORK/bk.out" 2>&1; rc=$?
 check "backup.sh single-server termina bem" test "$rc" -eq 0
-check "backup.sh salva o Storage do Supabase (somente leitura)" contem "$LOG" "-v $SB/volumes/storage:/data:ro"
+check "backup.sh salva o Storage do Supabase (somente leitura)" \
+  contem "$LOG" "--mount type=bind,\"source=$SB/volumes/storage\",target=/data,readonly"
 check "o arquivo dos anexos existe ao lado do dump" \
   bash -c 'ls "$1"/backups/storage-*.tgz >/dev/null 2>&1' _ "$PROJ"
 rm -f "$PROJ"/backups/storage-*.tgz
@@ -265,12 +295,13 @@ check "e não imprime 'backup concluído'" bash -c '! grep -q "backup concluído
 check "e não deixa o arquivo cortado dos anexos (nem o .parcial) na pasta" \
   bash -c '! ls "$1"/backups/storage-*.tgz >/dev/null 2>&1 && ! ls "$1"/backups/.storage-*.parcial >/dev/null 2>&1' _ "$PROJ"
 
-printf 'x' | gzip > "$PROJ/backups/db-20260922-030000.sql.gz"
-: > "$PROJ/backups/storage-20260922-030000.tgz"
+dump_de_mentira "$PROJ/backups/db-20260922-030000.sql.gz"
+tar czf "$PROJ/backups/storage-20260922-030000.tgz" -C "$SB/volumes/storage" .
 : > "$LOG"
 (cd "$PROJ" && printf 'RESTAURAR\n' | bash "$KIT_DIR/restore.sh" backups/db-20260922-030000.sql.gz) > "$WORK/rs.out" 2>&1; rc=$?
 check "restore.sh single-server termina bem" test "$rc" -eq 0
 check "restore.sh devolve os anexos ao Storage" contem "$LOG" "-v $SB/volumes/storage:/data "
+check "restore.sh confere se a função do limite de login voltou com o dump" contem "$LOG" 'fn_limite_de_tentativas_do_auth'
 check "restore.sh usa o arquivo PAR do dump" contem "$LOG" 'tar xzf /in/storage-20260922-030000.tgz'
 rm -f "$PROJ/backups/storage-20260922-030000.tgz"
 (cd "$PROJ" && printf 'RESTAURAR\n' | bash "$KIT_DIR/restore.sh" backups/db-20260922-030000.sql.gz) > "$WORK/rs.out" 2>&1
@@ -314,7 +345,88 @@ check "host sem remetente é SMTP incompleto, como no CRM (rc=1)" test "$rc" -ne
 
 env_sb_inicial
 PSQL_SMTP='' smtp; rc=$?
-check "CRM sem SMTP nenhum: não inventa, sai 1 para quem chama avisar" test "$rc" -ne 0
+check "CRM sem SMTP nem Resend: não inventa, sai 1 para quem chama avisar" test "$rc" -ne 0
+check "e o .env do Supabase fica intacto" bash -c 'grep -qx "SMTP_HOST=supabase-mail" "$1" && grep -qx "SMTP_PASS=fake_mail_password" "$1"' _ "$SB/.env"
+
+# Medido numa VPS v1.85.0: e-mail SÓ pela Resend (gravada pela tela), GoTrue no
+# supabase-mail, e o cadastro por convite morria em "Error sending confirmation email".
+echo "(c2) sem SMTP, o GoTrue manda pela Resend do CRM:"
+env_sb_inicial; rm -f "$FLAGS/envelope"
+PSQL_RESEND='RESEND_API_KEY\x1ft\x1f\x1fc1fe\x1f1b\x1f7a\nRESEND_FROM_EMAIL\x1ff\x1fconvite@loja.com\x1f\x1f\x1f\n' \
+  NODE_ABRE='re_daTela123' PSQL_SMTP='' smtp; rc=$?
+check "Resend da tela: sincroniza (rc=0)" test "$rc" -eq 0
+check "GoTrue aponta para o SMTP da Resend" grep -qx 'SMTP_HOST="smtp.resend.com"' "$SB/.env"
+check "na porta 465" grep -qx 'SMTP_PORT=465' "$SB/.env"
+check "usuário é 'resend'" grep -qx 'SMTP_USER="resend"' "$SB/.env"
+check "senha é a chave aberta pelo app" grep -qx 'SMTP_PASS="re_daTela123"' "$SB/.env"
+check "remetente é o RESEND_FROM_EMAIL da tela" grep -qx 'SMTP_ADMIN_EMAIL="convite@loja.com"' "$SB/.env"
+check "o envelope chega ao Node pela entrada, não pela linha de comando" \
+  bash -c 'grep -qx "c1fe 1b 7a" "$1" && ! grep -q c1fe "$2"' _ "$FLAGS/envelope" "$LOG"
+
+env_sb_inicial
+RESEND_API_KEY=re_doEnv RESEND_FROM_EMAIL=env@loja.com PSQL_RESEND='' PSQL_SMTP='' smtp; rc=$?
+check "sem linha no banco, a Resend do .env vale (rc=0)" \
+  bash -c '[ "$1" -eq 0 ] && grep -qx "SMTP_PASS=\"re_doEnv\"" "$2" && grep -qx "SMTP_ADMIN_EMAIL=\"env@loja.com\"" "$2"' _ "$rc" "$SB/.env"
+
+env_sb_inicial
+RESEND_API_KEY=re_doEnv RESEND_FROM_EMAIL=env@loja.com \
+  PSQL_RESEND='RESEND_API_KEY\x1ft\x1f\x1fc1fe\x1f1b\x1f7a\n' NODE_ABRE='re_daTela123' PSQL_SMTP='' smtp
+check "linha da tela vence o .env chave a chave (chave da tela, remetente do .env)" \
+  bash -c 'grep -qx "SMTP_PASS=\"re_daTela123\"" "$1" && grep -qx "SMTP_ADMIN_EMAIL=\"env@loja.com\"" "$1"' _ "$SB/.env"
+
+env_sb_inicial; touch "$FLAGS/envelope-falha"
+RESEND_API_KEY=re_doEnv RESEND_FROM_EMAIL=env@loja.com \
+  PSQL_RESEND='RESEND_API_KEY\x1ft\x1f\x1fc1fe\x1f1b\x1f7a\n' PSQL_SMTP='' smtp; rc=$?
+rm -f "$FLAGS/envelope-falha"
+check "envelope que não abre vale vazio, como no app (rc=1, sem cair no .env)" test "$rc" -ne 0
+check "e o .env do Supabase fica intacto" grep -qx 'SMTP_HOST=supabase-mail' "$SB/.env"
+
+env_sb_inicial
+RESEND_API_KEY=re_doEnv RESEND_FROM_EMAIL=env@loja.com \
+  PSQL_SMTP='smtp.loja.com\x1f587\x1fu\x1fs\x1fa@loja.com\x1f\n' smtp
+check "com SMTP no CRM, a Resend não entra (o app também prefere o SMTP)" grep -qx 'SMTP_HOST="smtp.loja.com"' "$SB/.env"
+
+# ════════════════════════════════════════════════════════════════════════════
+echo "(c3) o GoTrue conta as tentativas de login quando a função está no banco:"
+OVR="$KIT_DIR/supabase-single-server.override.yml"
+for g in PASSWORD MFA; do
+  check "gancho de $g nasce desligado e segue a chave do .env" \
+    grep -qF "GOTRUE_HOOK_${g}_VERIFICATION_ATTEMPT_ENABLED: \"\${LIMITE_DE_TENTATIVAS_NO_AUTH:-false}\"" "$OVR"
+  check "gancho de $g aponta para a função da migration" \
+    grep -qF "GOTRUE_HOOK_${g}_VERIFICATION_ATTEMPT_URI: \"pg-functions://postgres/public/fn_limite_de_tentativas_do_auth\"" "$OVR"
+done
+check "a função do gancho é a do baseline" \
+  grep -qF 'function public.fn_limite_de_tentativas_do_auth(event jsonb)' "$KIT_DIR/../supabase/baseline.sql"
+limite() { PROJECT_DIR="$PROJ" SINGLE_SERVER=1 SUPABASE_DB_URL=postgresql://x@supabase-db/postgres kit "${1:-sincronizar_limite_de_tentativas_do_gotrue}"; }
+
+env_sb_inicial; : > "$LOG"
+PSQL_LIMITE='f\n' limite; rc=$?
+check "função ausente: o gancho fica desligado e o auth não reinicia" \
+  bash -c '[ "$1" -eq 0 ] && ! grep -q LIMITE_DE_TENTATIVAS "$2" && ! grep -qF -- "--no-deps auth" "$3"' _ "$rc" "$SB/.env" "$LOG"
+PSQL_LIMITE='t\n' limite
+check "função no banco: liga" grep -qx 'LIMITE_DE_TENTATIVAS_NO_AUTH=true' "$SB/.env"
+check "e reinicia só o auth" contem "$LOG" 'compose up -d --no-deps auth'
+: > "$LOG"; PSQL_LIMITE='t\n' limite
+check "rodar de novo não reinicia o auth (idempotente)" nao_contem "$LOG" '--no-deps auth'
+PSQL_LIMITE=falha limite; rc=$?
+check "banco que não respondeu não muda o valor" \
+  bash -c '[ "$1" -eq 0 ] && grep -qx "LIMITE_DE_TENTATIVAS_NO_AUTH=true" "$2"' _ "$rc" "$SB/.env"
+PSQL_LIMITE='f\n' limite
+check "banco restaurado sem a função: desliga" grep -qx 'LIMITE_DE_TENTATIVAS_NO_AUTH=false' "$SB/.env"
+check "e reinicia o auth" contem "$LOG" '--no-deps auth'
+env_sb_inicial; touch "$FLAGS/compose-falha"
+PSQL_LIMITE='t\n' limite >/dev/null; rc=$?
+rm -f "$FLAGS/compose-falha"
+check "auth que não reiniciou: o valor volta, sem derrubar quem chamou" \
+  bash -c '[ "$1" -eq 0 ] && grep -qx "LIMITE_DE_TENTATIVAS_NO_AUTH=false" "$2"' _ "$rc" "$SB/.env"
+: > "$LOG"; PSQL_LIMITE='t\n' limite
+check "e a chamada seguinte tenta de novo" contem "$LOG" '--no-deps auth'
+
+# O update.sh anterior relê o _common.sh e chama religar_o_supabase depois do
+# baseline: é o corpo novo dela que entrega isto já na atualização que o traz.
+env_sb_inicial; : > "$LOG"
+PSQL_LIMITE='t\n' PS_NOMES='peca\n' limite 'PARADOS=peca; religar_o_supabase'
+check "religar as peças depois do banco liga o limite" grep -qx 'LIMITE_DE_TENTATIVAS_NO_AUTH=true' "$SB/.env"
 
 # ════════════════════════════════════════════════════════════════════════════
 echo "(d) o update.sh leva o Supabase à versão pinada:"
@@ -344,6 +456,29 @@ check "sobe o Supabase e espera ficar saudável" contem "$LOG" 'compose up -d --
 atualiza >/dev/null; rc=$?
 check "já na versão pinada: não chama o update.sh oficial" test ! -s "$UPSTREAM_LOG"
 check "mas sobe o Supabase do mesmo jeito (rc=0)" bash -c '[ "$1" -eq 0 ] && grep -qF "compose up -d --wait" "$2"' _ "$rc" "$LOG"
+
+: > "$LOG"
+PROJECT_DIR="$PROJ" SUPABASE_DB_URL=postgresql://x/y kit 'marcar_acesso_pendente ""; atualizar_supabase_single_server' >/dev/null 2>&1; rc=$?
+rm -f "$PROJ/.deskcomm-acesso-pendente"
+check "com o acesso ao banco pendente, a API dele não sobe" \
+  bash -c '[ "$1" -eq 0 ] && grep -qxF "compose up -d --no-deps --wait db auth storage" "$2"' _ "$rc" "$LOG"
+
+# O CRM segue em outro banco, conferido lá: a API do banco que não terminou
+# continua fora nas atualizações seguintes, até a conferência fechar nele.
+LOCAL=postgresql://postgres:x@supabase-db:5432/postgres OUTRO=postgresql://postgres:x@outro:5432/postgres
+PROJECT_DIR="$PROJ" SUPABASE_DB_URL="$LOCAL" kit 'PARADOS=sb-rest-1; marcar_acesso_pendente app' >/dev/null 2>&1
+PROJECT_DIR="$PROJ" SUPABASE_DB_URL="$OUTRO" kit 'acesso_concluido' >/dev/null 2>&1
+: > "$LOG"
+SUPABASE_DB_URL="$OUTRO" atualiza >/dev/null
+check "CRM em outro banco: a API que não foi conferida não sobe" \
+  bash -c 'grep -qxF "compose up -d --no-deps --wait db auth storage" "$1" && ! grep -qF "compose up -d --wait" "$1"' _ "$LOG"
+PROJECT_DIR="$PROJ" SUPABASE_DB_URL="$OUTRO" kit 'acesso_concluido' >/dev/null 2>&1; : > "$LOG"
+SUPABASE_DB_URL="$OUTRO" atualiza >/dev/null
+check "e uma segunda conferência no outro banco não muda isso" nao_contem "$LOG" 'compose up -d --wait'
+PROJECT_DIR="$PROJ" SUPABASE_DB_URL="$LOCAL" kit 'acesso_concluido' >/dev/null 2>&1; : > "$LOG"
+SUPABASE_DB_URL="$LOCAL" atualiza >/dev/null
+check "conferida no banco dela, a API volta a subir com o resto" contem "$LOG" 'compose up -d --wait'
+rm -f "$PROJ/.deskcomm-acesso-pendente-api"
 
 printf 'ref=self-hosted/v0.8.0\n' > "$SB/.supabase-version"; : > "$LOG"
 touch "$FLAGS/upstream-falha"
@@ -390,6 +525,19 @@ PSQL_SIGNUP='so_convite\n' atualiza_sm >/dev/null; rc=$?
 rm -f "$FLAGS/compose-falha"
 check "Supabase que não sobe: reprova sem mexer no modo de cadastro" \
   bash -c '[ "$1" -ne 0 ] && grep -qx "DISABLE_SIGNUP=false" "$2"' _ "$rc" "$SB/.env"
+
+# A Resend como SMTP do GoTrue chega JÁ na atualização que a traz, pelo mesmo
+# caminho do #1653: o corpo novo desta função, não a chamada do update.sh antigo.
+# DISABLE_SIGNUP já no valor do modo: sem ele o sincronizador do cadastro também
+# reinicia o auth na 1ª rodada, e o caso do reinício ficaria verde sem o do SMTP.
+env_sb_inicial; printf 'DISABLE_SIGNUP=false\n' >> "$SB/.env"; : > "$LOG"
+RESEND_API_KEY=re_doEnv RESEND_FROM_EMAIL=env@loja.com PSQL_RESEND='' PSQL_SMTP='' atualiza_sm >/dev/null; rc=$?
+check "Resend sem SMTP: a atualização leva a Resend ao GoTrue (rc=0)" \
+  bash -c '[ "$1" -eq 0 ] && grep -qx "SMTP_HOST=\"smtp.resend.com\"" "$2"' _ "$rc" "$SB/.env"
+check "e reinicia o auth para ele ler o SMTP novo" contem "$LOG" '--no-deps auth'
+: > "$LOG"
+RESEND_API_KEY=re_doEnv RESEND_FROM_EMAIL=env@loja.com PSQL_RESEND='' PSQL_SMTP='' atualiza_sm >/dev/null
+check "rodar de novo com o mesmo SMTP não reinicia o auth" nao_contem "$LOG" '--no-deps auth'
 
 echo "update.sh chama tudo isso no lugar certo:"
 U="$KIT_DIR/update.sh"

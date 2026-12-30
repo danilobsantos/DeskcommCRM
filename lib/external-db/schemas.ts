@@ -22,6 +22,26 @@ const modoTls = z.enum(MODOS_TLS);
 export const TIPOS_DE_IDENTIFICADOR = ["phone", "email"] as const;
 export type TipoDeIdentificador = (typeof TIPOS_DE_IDENTIFICADOR)[number];
 
+/** Espelha o CHECK de `external_db_connections.db_type` e `TipoBanco`. */
+export const TIPOS_DE_BANCO = ["postgres", "mysql", "oracle"] as const;
+/** O que a API aceita CRIAR hoje: todos os motores com driver instalado. */
+export const TIPOS_DE_BANCO_ACEITOS = ["postgres", "mysql", "oracle"] as const;
+
+/**
+ * Service name do Oracle aceito no cadastro. O driver lê o texto depois da barra
+ * do Easy Connect como mais do que um nome, então só passam letras, dígitos e
+ * `. _ $ # -` — o que um service name de verdade usa.
+ */
+export const SERVICE_NAME_ORACLE = /^[A-Za-z0-9][A-Za-z0-9._$#-]{0,127}$/;
+export const MENSAGEM_SERVICE_NAME_ORACLE = "O service name aceita só letras, números e . _ $ # -";
+
+/** Porta padrão de cada motor. */
+export function portaPadraoDoMotor(tipo: (typeof TIPOS_DE_BANCO)[number]): number {
+  if (tipo === "mysql") return 3306;
+  if (tipo === "oracle") return 1521;
+  return 5432;
+}
+
 const camposDeConexao = {
   label: z.string().trim().min(1).max(80),
   host: z.string().trim().min(1).max(255),
@@ -68,7 +88,8 @@ export const criarConexaoSchema = z
   .object({
     label: camposDeConexao.label,
     host: camposDeConexao.host,
-    port: camposDeConexao.port.default(5432),
+    port: camposDeConexao.port.optional(),
+    db_type: z.enum(TIPOS_DE_BANCO_ACEITOS).default("postgres"),
     database_name: camposDeConexao.database_name,
     username: camposDeConexao.username,
     password: camposDeConexao.password,
@@ -81,7 +102,13 @@ export const criarConexaoSchema = z
     customer_key_kind: camposDeConexao.customer_key_kind.default(null),
   })
   .strict()
-  .refine(chaveDoClienteCompleta, CHAVE_INCOMPLETA);
+  .refine(chaveDoClienteCompleta, CHAVE_INCOMPLETA)
+  .superRefine((v, ctx) => {
+    if (v.db_type === "oracle" && !SERVICE_NAME_ORACLE.test(v.database_name)) {
+      ctx.addIssue({ code: "custom", path: ["database_name"], message: MENSAGEM_SERVICE_NAME_ORACLE });
+    }
+  })
+  .transform((v) => ({ ...v, port: v.port ?? portaPadraoDoMotor(v.db_type) }));
 
 /**
  * Atualização parcial. `password` é opcional: ausente = não mexer na senha

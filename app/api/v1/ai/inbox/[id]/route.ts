@@ -10,9 +10,10 @@ import { z } from "zod";
 
 import { ok, fail } from "@/lib/api/wrappers";
 import { audit } from "@/lib/audit";
-import { avisoVisivelPara } from "@/lib/ai/inbox-destino";
+import { avisoVisivelPara, PAPEL_MINIMO_DA_CENTRAL } from "@/lib/ai/inbox-destino";
 import { requireRole } from "@/lib/auth/require-role";
 import { createAdminClient } from "@/lib/supabase/admin";
+import { createClient } from "@/lib/supabase/server";
 import { traduzir } from "@/lib/i18n/dicionario";
 import { logger } from "@/lib/logger";
 
@@ -33,7 +34,10 @@ export async function PATCH(req: NextRequest, ctx: Ctx): Promise<Response> {
     return fail("invalid_request", "id inválido.", 400, { requestId });
   }
 
-  const authz = await requireRole("agent", { requestId, resource: "agent_inbox_items" });
+  const authz = await requireRole(PAPEL_MINIMO_DA_CENTRAL, {
+    requestId,
+    resource: "agent_inbox_items",
+  });
   if (!authz.ok) return authz.response;
   const t = (texto: string) => traduzir(texto, authz.user.idioma);
   const { user: authUser, org } = authz;
@@ -52,8 +56,22 @@ export async function PATCH(req: NextRequest, ctx: Ctx): Promise<Response> {
     });
   }
 
+  // Quem grava é o servidor; quem diz se a pessoa vê o aviso é a sessão dela.
+  const sessao = await createClient();
+  const { data: visivel, error: erroDaLeitura } = await sessao
+    .from("agent_inbox_items")
+    .select("id")
+    .eq("id", id)
+    .eq("organization_id", org.orgId)
+    .maybeSingle();
+  if (erroDaLeitura)
+    return fail("internal_error", t("Falha ao atualizar o aviso."), 500, { requestId });
+  if (!visivel) {
+    return fail("not_found", t("Aviso não encontrado nesta organização."), 404, { requestId });
+  }
+
   const admin = createAdminClient();
-  const visivel = avisoVisivelPara(authUser.id);
+  const filtroVisibilidade = avisoVisivelPara(authUser.id);
   // PostgREST ≤14.3 quebra `or=` + RETURNING na MESMA requisição (42703 num
   // ENDEREÇO para uma coluna que existe; v12.2.11 é o pin do Supabase em produção,
   // corrigido só no 14.4). Então a VISIBILIDADE fica no UPDATE (sem `.select()`),
@@ -64,7 +82,7 @@ export async function PATCH(req: NextRequest, ctx: Ctx): Promise<Response> {
     .update({ status: parsed.data.status })
     .eq("id", id)
     .eq("organization_id", org.orgId)
-    .or(visivel);
+    .or(filtroVisibilidade);
   if (error) {
     // `23505` — um índice único parcial das migrations 0491/0527/0538 recusou a
     // virada para `open`: já existe um aviso ABERTO com a mesma chave nesta
@@ -87,17 +105,17 @@ export async function PATCH(req: NextRequest, ctx: Ctx): Promise<Response> {
     });
     return fail("internal_error", t("Falha ao atualizar o aviso."), 500, { requestId });
   }
-  const { data, error: erroDaLeitura } = await admin
+  const { data, error: erroNaReleitura } = await admin
     .from("agent_inbox_items")
     .select("id, kind, severity, title, body, ref_kind, ref_id, status, created_at")
     .eq("id", id)
     .eq("organization_id", org.orgId)
-    .or(visivel)
+    .or(filtroVisibilidade)
     .maybeSingle();
-  if (erroDaLeitura) {
+  if (erroNaReleitura) {
     logger.error("ai-inbox: falha ao reler aviso atualizado", {
       request_id: requestId,
-      codigo: erroDaLeitura.code ?? "sem_codigo",
+      codigo: erroNaReleitura.code ?? "sem_codigo",
     });
     return fail("internal_error", t("Falha ao atualizar o aviso."), 500, { requestId });
   }

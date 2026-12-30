@@ -36,6 +36,7 @@ const get = vi.hoisted(() => vi.fn());
 vi.mock("@/lib/api/client", () => ({ apiClient: { post, get, patch: vi.fn() } }));
 vi.mock("sonner", () => ({ toast: { error: vi.fn(), success: vi.fn(), warning: vi.fn() } }));
 vi.mock("@/hooks/auth/AuthProvider", () => ({
+  useModulosLigados: () => [],
   usePermission: (chave: string) => chave === "pipeline.move_card",
 }));
 vi.mock("@/hooks/kanban/useUpdateLead", () => ({
@@ -78,7 +79,7 @@ function renderCard() {
 /** Abre o menu "⋯" e o submenu "Responsável" (hover, o gesto do desktop). */
 async function abrirSubmenuResponsavel(user: ReturnType<typeof userEvent.setup>) {
   renderCard();
-  await user.click(screen.getByRole("button", { name: "Ações do lead" }));
+  await user.click(screen.getByRole("button", { name: "Ações do negócio" }));
   await screen.findByRole("menuitem", { name: "Editar" });
   await user.hover(screen.getByRole("menuitem", { name: "Responsável" }));
   return await screen.findByRole("menu", { name: "Responsável" });

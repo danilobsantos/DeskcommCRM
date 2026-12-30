@@ -39,7 +39,7 @@ Nenhum componente exige mudança de schema no caminho quente.
 |---|---|---|
 | **Turnos até o desfecho** | ✅ | `count(messages)` por `conversation_id` entre `agent_cases.opened_at` e `closed_at` |
 | **Opt-out** | ✅ | `contacts.is_blocked` + `blocked_at` (gravado pela detecção de STOP no inbound) |
-| **Pedido explícito de humano** | ✅ | `crm_lead_activities` tipo `handoff_triggered` + `conversations.last_handoff_reason` + `contacts.force_human` |
+| **Pedido explícito de humano** | ✅ | `fn_passagens_para_pessoa` (migration 9799): uma por linha de `passagens_de_atendimento`, a mesma conta de Uso de IA e Evolução |
 | **Insistência do agente** ⭐ | ✅ | `agent_cases.followup_attempts` — **coluna já existe e nenhuma tela a lê** |
 | **Abandono** | ◐ | Derivável: sem `inbound` após a última `outbound` e sem desfecho. **Falta definir a janela por canal** |
 | **Reabertura** | ◐ | Novo `agent_cases` na mesma `conversation_id` em janela curta. **Falta definir a janela**; e só cobre casos, não leads (dependência do cap. 5) |
@@ -102,6 +102,8 @@ Três réguas precisam ser fixadas antes da implementação. Nenhuma tem respost
 **5.1 O que é "primeira resposta útil".** Proposta: a primeira `outbound` do agente que **não** é apenas acusar recebimento. Operacionalização barata, sem modelo: a primeira `outbound` que ocorre **depois** de o agente ter chamado alguma ferramenta de leitura ou escrita no mesmo turno — ou seja, a primeira resposta que teve trabalho por trás. Descarta "Olá! Já vou verificar" sem precisar classificar texto.
 
 **5.2 A janela de abandono.** Depende do canal: em WhatsApp, 48h sem resposta significa outra coisa que em e-mail. Proposta: knob por canal, começando em 72h, e a decisão fica em `channel_knobs` — o que satisfaz o invariante 6 (configuração com superfície).
+
+Na consulta por período, a base é o número de conversas com pelo menos um envio no intervalo, mesmo que tenham recebido outro envio, resposta ou encerramento depois. Cada conversa entra uma vez. O abandono considera a última saída dentro do intervalo e, no instante da consulta, a conversa ainda sem resolução ou encerramento, sem resposta posterior e com silêncio acima da régua da organização.
 
 **5.3 O denominador.** A doutrina exige que seja o **desfecho por demanda**, e a demanda ainda não é entidade de primeira classe (cap. 5). `agent_cases` é o embrião mais próximo — tem `opened_at`, `closed_at`, `status` com desfecho e vínculo com conversa e lead.
 

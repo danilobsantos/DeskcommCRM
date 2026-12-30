@@ -435,7 +435,7 @@ describe("o rótulo da lista da organização mede até o FIM do dia do prazo", 
     expect(emSaoPaulo(vesperaNoite)).toBe("2026-10-04");
     expect(rotuloAntigo(vesperaNoite)).toBe("atrasado hoje"); // o defeito
     expect(diasDeAtraso(prazo, vesperaNoite)).toBe(0);
-    expect(distanciaDoPrazo(prazo, t, vesperaNoite).label).toBe("em 23h");
+    expect(distanciaDoPrazo(prazo, "received", t, vesperaNoite).label).toBe("em 23h");
   });
 
   it("mede 23 horas de defeito, uma por vez", () => {
@@ -457,41 +457,41 @@ describe("o rótulo da lista da organização mede até o FIM do dia do prazo", 
     // No instante exato do fim: `diasDeAtraso` já é 1 (o dia civil virou), e o
     // rótulo tem de acompanhar — é o mesmo milissegundo que a contagem da
     // plataforma documenta.
-    expect(distanciaDoPrazo(prazo, t, fim).label).toBe("atrasado hoje");
+    expect(distanciaDoPrazo(prazo, "received", t, fim).label).toBe("atrasado hoje");
     expect(diasDeAtraso(prazo, fim)).toBe(1);
     expect(computeRiskLevel(prazo, recebido, fim)).toBe("expired");
     expect(computeSlaBucket(prazo, recebido, fim)).toBe("overdue");
     // um minuto antes ainda não:
-    expect(distanciaDoPrazo(prazo, t, new Date(fim.getTime() - 60_000)).label).toBe("em 0h");
+    expect(distanciaDoPrazo(prazo, "received", t, new Date(fim.getTime() - 60_000)).label).toBe("em 0h");
   });
 
   it("os rótulos continuam os quatro de antes, e o 'em Nd' conta até o fim", () => {
     const formas = new Set<string>();
     for (let h = -240; h <= 240; h += 1) {
       const agora = new Date(new Date(prazo).getTime() + h * 3_600_000);
-      formas.add(distanciaDoPrazo(prazo, t, agora).label.replace(/\d+/, "N"));
+      formas.add(distanciaDoPrazo(prazo, "received", t, agora).label.replace(/\d+/, "N"));
     }
     expect([...formas].sort()).toEqual(["Nd atrasado", "atrasado hoje", "em Nd", "em Nh"].sort());
 
     // "em 2d" às 09h de 03/10 (o antigo dizia "em 1d")
     const doisDiasAntes = new Date("2026-10-03T12:00:00.000Z");
     expect(rotuloAntigo(doisDiasAntes)).toBe("em 1d"); // o defeito
-    expect(distanciaDoPrazo(prazo, t, doisDiasAntes).label).toBe("em 2d");
+    expect(distanciaDoPrazo(prazo, "received", t, doisDiasAntes).label).toBe("em 2d");
   });
 
   it("o urgente passou a ser 48h até o fim, e não 48h até o início", () => {
     const doisDiasAntes = new Date("2026-10-03T12:00:00.000Z"); // 09:00 de 03/10
-    expect(distanciaDoPrazo(prazo, t, doisDiasAntes).urgent).toBe(false);
+    expect(distanciaDoPrazo(prazo, "received", t, doisDiasAntes).urgent).toBe(false);
     const vespera = new Date("2026-10-04T12:00:00.000Z"); // 09:00 de 04/10
-    expect(distanciaDoPrazo(prazo, t, vespera).urgent).toBe(true);
+    expect(distanciaDoPrazo(prazo, "received", t, vespera).urgent).toBe(true);
     const atrasado = new Date("2026-10-20T12:00:00.000Z");
-    expect(distanciaDoPrazo(prazo, t, atrasado).urgent).toBe(true);
+    expect(distanciaDoPrazo(prazo, "received", t, atrasado).urgent).toBe(true);
   });
 
   it("prazo ausente ou ilegível não vira atraso nem some", () => {
     const agora = new Date("2026-10-20T12:00:00.000Z");
-    expect(distanciaDoPrazo(null, t, agora)).toEqual({ label: "—", urgent: false });
-    expect(distanciaDoPrazo("não-é-data", t, agora)).toEqual({
+    expect(distanciaDoPrazo(null, "received", t, agora)).toEqual({ label: "—", urgent: false });
+    expect(distanciaDoPrazo("não-é-data", "received", t, agora)).toEqual({
       label: "não-é-data",
       urgent: false,
     });
@@ -697,7 +697,7 @@ describe("o alerta 'vencida' do painel vira junto com o selo", () => {
     expect(diasDeAtraso(prazoIso, fim)).toBe(1);
     expect(computeRiskLevel(prazoIso, recebido, fim)).toBe("expired");
     expect(computeSlaBucket(prazoIso, recebido, fim)).toBe("overdue");
-    expect(distanciaDoPrazo(prazoIso, t, fim).label).toBe("atrasado hoje");
+    expect(distanciaDoPrazo(prazoIso, "received", t, fim).label).toBe("atrasado hoje");
   });
 
   it("a rota filtra `due_at` só pelo corte da janela, e não lê o instante dele", () => {
@@ -797,7 +797,11 @@ function leDueAt(arquivo: string): string[] {
   return readFileSync(join(RAIZ, arquivo), "utf8")
     .split(/\r?\n/)
     .map((linha, i) => ({ linha: i + 1, texto: linha }))
-    .filter((l) => /due_at/.test(l.texto))
+    // Palavra inteira: `task_reminder_due_at` (9038) é o prazo da TAREFA que
+    // motivou um lembrete, não o prazo legal do titular, e o casamento por
+    // substring o puxava para cá. Nenhum outro identificador cola letra em
+    // `due_at` nas AREAS — a varredura continua achando os mesmos consumidores.
+    .filter((l) => /\bdue_at\b/.test(l.texto))
     .map((l) => `${l.linha}: ${l.texto.trim()}`);
 }
 
@@ -826,6 +830,11 @@ const LEEM_PELO_HELPER: readonly string[] = [
   "lib/lgpd/balde-de-sla.ts",
   "lib/lgpd/contagem-do-prazo.ts",
   "lib/lgpd/repository.ts",
+  // A rota do art. 12.º sabe comparar dois prazos sem ler instante: o vencimento
+  // novo e o `due_at` que a linha já prometia são comparados por DIA CIVIL
+  // (`diaDoPrazo`), e o valor gravado volta à meia-noite UTC do dia novo. Foi
+  // esta troca que tirou a rota da dívida congelada (#2342).
+  "app/api/v1/lgpd/requests/[id]/art12/route.ts",
   "app/api/v1/lgpd/requests/route.ts",
   "app/api/v1/admin/lgpd/requests/route.ts",
   "components/admin/lgpd/LgpdRequestsTable.tsx",
@@ -860,17 +869,20 @@ const REPASSA_O_VALOR: readonly string[] = [
  * milissegundos, e por quê. Cada entrada carrega o motivo escrito; entrada que
  * deixa de casar é vermelho pedindo remoção.
  *
- * ═══ ESTÁ VAZIA — sete recortes depois ═══
+ * ═══ HOJE: VAZIA — e vazia é o estado que a lista quer (#2342) ═══
  *
- * Ela nasceu com uma entrada só (#2101). Chegou a sete. Está vazia desde o
- * recorte do `admin/dashboard/kpis`, e vazia é o estado que a lista quer: cada
- * linha que sai é uma superfície que passou a ler o dia pelo helper.
+ * Ela nasceu com uma entrada só (#2101). Chegou a sete, foi a zero no recorte do
+ * `admin/dashboard/kpis`, e voltou a uma com a rota do art. 12.º, que comparava
+ * dois prazos em milissegundos. A rota passou a comparar os dois prazos pelo
+ * helper do dia (`diaDoPrazo`) e a gravar a meia-noite UTC do dia novo: a
+ * entrada saiu, e a lista voltou a zero. Cada linha que sai é uma superfície que
+ * passou a ler o dia pelo helper.
  *
- * **Vazia não é "o gate sumiu".** Os dois casos que a usam continuam valendo:
+ * **Lista vazia não é "o gate sumiu".** Os dois casos que a usam continuam valendo:
  * arquivo que lê `due_at` sem estar em nenhuma das três listas é vermelho, e um
- * arquivo em duas listas também. O que está vazio é só a TERCEIRA lista; a
- * varredura e a partição seguem de pé, e é por isso que este bloco fica aqui em
- * vez de ser apagado.
+ * arquivo em duas listas também. A varredura e a partição seguem de pé — lista
+ * que enche de volta volta a ser medida — e é por isso que este bloco fica aqui
+ * em vez de ser apagado.
  */
 const DIVIDA_CONGELADA: ReadonlyArray<{ arquivo: string; motivo: string }> = [];
 

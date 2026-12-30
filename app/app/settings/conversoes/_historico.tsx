@@ -22,6 +22,12 @@ import { traduzir } from "@/lib/i18n/dicionario";
 import type { Idioma } from "@/lib/i18n/idiomas";
 
 import { ReprocessarConversao } from "./_reprocessar";
+import { LinkDoNegocio } from "./_linkDoNegocio";
+
+// Os recibos antigos também guardam o código. O Data Manager acrescenta
+// PROCESSING_ERROR_REASON_ ao código da API Google Ads (#7253).
+const RECUSA_POR_CONTAGEM =
+  /\b(?:PROCESSING_ERROR_REASON_)?ONE_PER_CLICK_CONVERSION_ACTION_NOT_PERMITTED_WITH_BRAID\b/;
 
 const ROTULO_DO_PERIODO: Record<(typeof PERIODOS)[number], string> = {
   hoje: "Hoje",
@@ -71,8 +77,14 @@ export function HistoricoDeEnvios({
   const paginas = Math.max(1, Math.ceil(total / TAMANHO_DA_PAGINA));
   const eventos = [
     { valor: "Purchase", rotulo: "Compra" },
+    { valor: "LeadSubmitted", rotulo: "Nascimento por anúncio" },
     ...regras.map((r) => ({ valor: r.eventName, rotulo: r.label })),
   ];
+  const rotuloVisivel = (evento: string) => {
+    if (!evento.startsWith("MetaEtapa:")) return t(rotuloDoEvento(evento, regras));
+    const nome = regras.find((r) => r.eventName === evento)?.label;
+    return nome ? `${t("Entrada na etapa")} ${nome}` : t("Entrada na etapa");
+  };
   const link = (pagina: number) => {
     const p = new URLSearchParams({
       aba: "historico",
@@ -128,7 +140,7 @@ export function HistoricoDeEnvios({
             <option value="">{t("Todos os eventos")}</option>
             {eventos.map((e) => (
               <option key={e.valor} value={e.valor}>
-                {t(e.rotulo)}
+                {rotuloVisivel(e.valor)}
               </option>
             ))}
           </select>
@@ -180,7 +192,7 @@ export function HistoricoDeEnvios({
                   <summary className="flex cursor-pointer flex-wrap items-center justify-between gap-3 p-3 text-sm">
                     <div className="min-w-0">
                       <p className="font-medium">
-                        {t(rotuloDoEvento(l.evento, regras))}
+                        {rotuloVisivel(l.evento)}
                         <span className="ml-2 text-xs text-muted-foreground">
                           {l.plataforma === "google_ads"
                             ? "Google Ads"
@@ -189,6 +201,11 @@ export function HistoricoDeEnvios({
                               : l.plataforma}
                         </span>
                       </p>
+                      {l.plataforma === "google_ads" && (
+                        <p className="text-xs text-muted-foreground">
+                          {t("Conta de destino")}: {l.googleCustomerId ?? "—"}
+                        </p>
+                      )}
                       <p className="truncate text-xs text-muted-foreground">
                         {l.tituloDoLead ?? t("(sem título)")} ·{" "}
                         {new Date(l.tentadoEm).toLocaleString(idioma)}
@@ -201,8 +218,20 @@ export function HistoricoDeEnvios({
                     </span>
                   </summary>
                   <div className="flex flex-col gap-2 border-t bg-muted/30 p-3 text-xs">
-                    {l.motivo && <p>{t(MOTIVO_LEGIVEL[l.motivo] ?? l.motivo)}</p>}
-                    {l.detalhe && <p className="text-muted-foreground">{l.detalhe}</p>}
+                    {l.plataforma === "google_ads" &&
+                    l.motivo === "recusado_pela_plataforma" &&
+                    RECUSA_POR_CONTAGEM.test(l.detalhe ?? "") ? (
+                      <p>
+                        {t(
+                          "O Google recusou este envio porque a ação contava “Uma” por clique. No Google Ads, mude a contagem dessa ação para “Todas”. Depois, clique em “Verificar ou tentar novamente”.",
+                        )}
+                      </p>
+                    ) : (
+                      l.motivo && <p>{t(MOTIVO_LEGIVEL[l.motivo] ?? l.motivo)}</p>
+                    )}
+                    {l.detalhe && (
+                      <p className="[overflow-wrap:anywhere] text-muted-foreground">{l.detalhe}</p>
+                    )}
                     <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1">
                       <dt className="text-muted-foreground">{t("ID do evento")}</dt>
                       <dd className="font-mono break-all">{l.eventoId ?? "—"}</dd>
@@ -232,12 +261,9 @@ export function HistoricoDeEnvios({
                       )}
                     </dl>
                     <div className="flex flex-wrap gap-2">
-                      <a
-                        className="underline underline-offset-2"
-                        href={`/app/kanban?lead=${l.leadId}`}
-                      >
+                      <LinkDoNegocio className="underline underline-offset-2" leadId={l.leadId}>
                         {t("Abrir negócio")}
-                      </a>
+                      </LinkDoNegocio>
                       {situacao !== "entregue" && (
                         <ReprocessarConversao leadId={l.leadId} idioma={idioma} evento={l.evento} />
                       )}

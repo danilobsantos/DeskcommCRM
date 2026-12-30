@@ -56,7 +56,7 @@ const VALORES = { "1": "Rafael", "2": "DESK-001", "3": "30/07" };
  * O "banco" que o admin client enxerga: UMA conexão por organização, com o SEU
  * número e o SEU token. É essa separação que os casos 2 e 3 medem.
  */
-let sessoes: Record<string, { phoneNumberId: string; cifrado: string; token: string }> = {};
+let sessoes: Record<string, { phoneNumberId: string; cifrado: string; token: string; wabaId?: string | null }> = {};
 /** A organização que a sessão autenticada enxerga na rota. */
 let orgAtiva = ORG_A;
 
@@ -75,6 +75,7 @@ function cadeia(tabela: string, filtros: Record<string, unknown>): Record<string
           data: {
             meta_phone_number_id: conexao.phoneNumberId,
             meta_token_encrypted: conexao.cifrado,
+            meta_waba_id: conexao.wabaId ?? null,
           },
           error: null,
         };
@@ -205,6 +206,21 @@ describe("o modelo sai pela credencial da sessão", () => {
     expect(consultas).toContain("meta_templates");
   });
 
+  it("o modelo direto leva messaging_account_id da WABA gravada na sessão (#7110)", async () => {
+    sessoes = {
+      [ORG_A]: { phoneNumberId: "1103328999528818", cifrado: "\\xcifra-a", token: "tok-da-tela", wabaId: "987654321012345" },
+    };
+    vi.stubEnv("META_PHONE_NUMBER_ID", "");
+    vi.stubEnv("META_SYSTEM_USER_TOKEN", "");
+    const spy = stubFetch({ messages: [{ id: "wamid.TPL" }] });
+    const { db } = dbDoEspelho();
+
+    await sendTemplateForSession(db, envio(ORG_A, "1103328999528818"));
+
+    const corpo = JSON.parse(spy.mock.calls[0]![1]!.body as string) as Record<string, unknown>;
+    expect(corpo.messaging_account_id).toBe("987654321012345");
+  });
+
   it("o token de OUTRA organização não sai por este número", async () => {
     sessoes = {
       [ORG_A]: { phoneNumberId: "111", cifrado: "\\xcifra-a", token: "tok-da-org-a" },
@@ -223,7 +239,7 @@ describe("o modelo sai pela credencial da sessão", () => {
     expect(autorizacao).not.toContain("org-a");
   });
 
-  it("pedir o número de OUTRA organização não devolve o token dela — cai no ambiente", async () => {
+  it("pedir o número de OUTRA organização não devolve o token dela — nem o do ambiente", async () => {
     sessoes = {
       [ORG_A]: { phoneNumberId: "111", cifrado: "\\xcifra-a", token: "tok-da-org-a" },
       [ORG_B]: { phoneNumberId: "222", cifrado: "\\xcifra-b", token: "tok-da-org-b" },
@@ -233,13 +249,13 @@ describe("o modelo sai pela credencial da sessão", () => {
     const spy = stubFetch({ messages: [{ id: "wamid.X" }] });
     const { db } = dbDoEspelho();
 
-    // A organização B pedindo o número da A: a chave é o PAR, então não casa —
-    // e o que sobra é a reserva do ambiente, nunca a credencial do vizinho.
-    await sendTemplateForSession(db, envio(ORG_B, "111"));
-
-    const { url, autorizacao } = chamadaGraph(spy);
-    expect(url).toContain("/999/messages");
-    expect(autorizacao).toBe("Bearer tok-do-ambiente");
+    // A organização B pedindo o número da A: a chave é o PAR, então não casa.
+    // A reserva do ambiente só vale para o número dela (999), e 111 não é ele:
+    // o desfecho é canal não conectado, nunca a credencial do vizinho nem a do env.
+    await expect(sendTemplateForSession(db, envio(ORG_B, "111"))).rejects.toThrow(
+      /^meta_not_configured/,
+    );
+    expect(spy).not.toHaveBeenCalled();
   });
 
   it("instalação que só tem o ambiente continua enviando", async () => {
@@ -254,6 +270,8 @@ describe("o modelo sai pela credencial da sessão", () => {
     const { url, autorizacao } = chamadaGraph(spy);
     expect(url).toContain("/999/messages");
     expect(autorizacao).toBe("Bearer tok-do-ambiente");
+    const corpo = JSON.parse(spy.mock.calls[0]![1]!.body as string) as Record<string, unknown>;
+    expect(corpo).not.toHaveProperty("messaging_account_id");
   });
 
   it("sem credencial nenhuma o desfecho continua o de canal não conectado", async () => {

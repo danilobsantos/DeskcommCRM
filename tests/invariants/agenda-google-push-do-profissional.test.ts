@@ -84,6 +84,18 @@ const RESOLVE = "select public.fn_google_resolve($1, $2, $3, $4, $5, 'local')";
 beforeAll(async () => {
   seedGov();
   await pool.query(
+    `update organizations
+        set settings = jsonb_set(
+          coalesce(settings, '{}'::jsonb),
+          '{scheduling}',
+          coalesce(settings->'scheduling', '{}'::jsonb)
+            || '{"providers_enabled":true,"providers_google_enabled":true}'::jsonb,
+          true
+        )
+      where id = $1`,
+    [GOV_ORG],
+  );
+  await pool.query(
     "insert into organizations(id, slug, display_name, legal_name) values ($1, $2, 'Vizinha', 'Vizinha') on conflict do nothing",
     [ORG_VIZINHA, `vizinha-9014-${ORG_VIZINHA}`],
   );

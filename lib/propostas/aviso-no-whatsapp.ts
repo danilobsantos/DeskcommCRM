@@ -9,6 +9,7 @@
  * Uma queda exatamente entre o envio e a baixa pode repetir o aviso — para a
  * equipe, nunca para o cliente.
  */
+import { lerPessoalDoContato } from "@/lib/contacts/contato-pessoal";
 import type { EventRow } from "@/lib/event-log/dispatcher";
 import {
   ADIAMENTO_DO_CANAL_MS,
@@ -22,22 +23,77 @@ import {
   type PacingDoAviso,
   type TransporteDoAviso,
 } from "@/lib/escalacao/aviso-ao-suporte";
+import { resolveDestinoDoEnvio, type MundoDoAviso } from "@/lib/escalacao/membros-do-aviso";
 import { primeiroNome } from "@/lib/escalacao/texto-do-aviso";
 import { urlPublicaUsavel } from "@/lib/escalacao/url-publica";
 import { traduzir } from "@/lib/i18n/dicionario";
 import type { Idioma } from "@/lib/i18n/idiomas";
+import type { createAdminClient } from "@/lib/supabase/admin";
 
 export const EVENTO_PROPOSTA_PRONTA = "proposal.ready_for_review";
 
 export interface AvisoDePropostaDb {
   preferencia(orgId: string): Promise<boolean>;
   carregaConfig(orgId: string): Promise<ConfigDoAviso | null>;
-  carregaProposta(orgId: string, propostaId: string): Promise<{ titulo: string | null; status: string; contact_id: string | null } | null>;
+  carregaProposta(orgId: string, propostaId: string): Promise<{
+    titulo: string | null;
+    status: string;
+    contact_id: string | null;
+    /** A conversa que gerou o rascunho — de onde a #3803 tira o responsável. */
+    conversation_id?: string | null;
+    /** O negócio da proposta: com ele, o destino é o responsável pelo negócio. */
+    lead_id?: string | null;
+    /** Contato marcado como pessoal: o aviso fica na Central e não vai ao WhatsApp. */
+    contato_pessoal?: boolean;
+  } | null>;
+  /**
+   * O mundo do destino dinâmico (#3803), o MESMO do aviso de caso. Opcional
+   * porque os dublês anteriores a esta entrega não o têm e seguem no número
+   * fixo; o adapter de produção (que é o do aviso de caso) o entrega.
+   */
+  carregaMundoDoAviso?(entrada: {
+    organizationId: string;
+    conversationId: string | null;
+    contactId: string | null;
+    leadId?: string | null;
+  }): Promise<MundoDoAviso>;
   avisoAberto(orgId: string, propostaId: string): Promise<boolean>;
   nomeDoContato(orgId: string, contactId: string): Promise<string | null>;
   carregaCanal(orgId: string, channelSessionId: string): Promise<CanalDoAviso | null>;
+  /** A mesma pergunta do aviso de caso: o destino é uma conexão ATIVA desta organização? */
+  destinoEhDaPropriaOrganizacao(orgId: string, telefone: string): Promise<boolean>;
   registraJidDoAviso(orgId: string, jid: string): Promise<void>;
   marcaDaOrganizacao(orgId: string): Promise<{ nome: string; idioma: Idioma }>;
+}
+
+/**
+ * A proposta do aviso, com o negócio dela e a marca de pessoal do contato. Falha
+ * de leitura LANÇA: nada foi enviado ainda, e o dreno tenta de novo.
+ */
+export async function carregaPropostaDoAviso(
+  admin: ReturnType<typeof createAdminClient>,
+  orgId: string,
+  propostaId: string,
+): ReturnType<AvisoDePropostaDb["carregaProposta"]> {
+  // ⚠️ Organização junto do id: o client é service-role e ignora RLS.
+  const { data, error } = await admin
+    .from("crm_proposals")
+    .select("titulo, status, contact_id, conversation_id, lead_id")
+    .eq("organization_id", orgId)
+    .eq("id", propostaId)
+    .maybeSingle();
+  if (error) throw new Error(`Não foi possível ler a proposta do aviso: ${error.message}`);
+  const proposta = data as {
+    titulo: string | null;
+    status: string;
+    contact_id: string | null;
+    conversation_id: string | null;
+    lead_id: string | null;
+  } | null;
+  if (!proposta?.contact_id) return proposta;
+  const { pessoal, erro } = await lerPessoalDoContato(admin, { organizationId: orgId, contactId: proposta.contact_id });
+  if (erro) throw new Error(`Não foi possível ler o contato da proposta: ${erro}`);
+  return { ...proposta, contato_pessoal: pessoal };
 }
 
 export interface AvisoDePropostaDeps {
@@ -110,6 +166,7 @@ export async function aplicaAvisoDeProposta(deps: AvisoDePropostaDeps, row: Even
 
   const proposta = await deps.db.carregaProposta(orgId, propostaId);
   if (!proposta || proposta.status !== "rascunho") return skipped("proposta_fora_de_rascunho");
+  if (proposta.contato_pessoal) return skipped("contato_pessoal");
   if (!(await deps.db.avisoAberto(orgId, propostaId))) return skipped("aviso_ja_resolvido");
 
   const tentativa = row.attempts + 1;
@@ -142,7 +199,30 @@ export async function aplicaAvisoDeProposta(deps: AvisoDePropostaDeps, row: Even
   const pacing = await deps.pacing.decide(orgId, canalId, agora);
   if (!pacing.liberado) return retry(pacing.liberaEm, `pacing:${pacing.motivo}`);
 
-  const to = await deps.transporte.resolveDestino(orgId, canal, cfg.telefone_destino);
+  // ── PARA QUEM vai o aviso (#3803) ─────────────────────────────────────────
+  // Mesma decisão do aviso de caso, pela mesma função: o modo `fixo` (o
+  // `default` da coluna) devolve o número da empresa sem uma consulta a mais, e
+  // o modo `responsavel` lê o responsável pelo negócio da proposta; sem negócio
+  // nela, a conversa do rascunho, o negócio aberto do contato e a carteira. Cai
+  // no número da empresa quando ninguém serve.
+  const destino = await resolveDestinoDoEnvio({
+    config: { destino_modo: cfg.destino_modo, telefone_destino: cfg.telefone_destino },
+    organizationId: orgId,
+    conversationId: proposta.conversation_id ?? null,
+    contactId: proposta.contact_id,
+    leadId: proposta.lead_id ?? null,
+    carregaMundo: deps.db.carregaMundoDoAviso,
+    aviso: "proposta",
+  });
+  if (!destino.telefone) return falha("sem_destino");
+  // O destino agora pode vir do WhatsApp de uma pessoa (#3803), que nenhuma
+  // checagem de configuração viu na hora do envio. Mesma guarda do aviso de
+  // caso: número conectado desta organização fecha o laço robô-com-robô.
+  if (await deps.db.destinoEhDaPropriaOrganizacao(orgId, destino.telefone)) {
+    return falha("destino_da_propria_organizacao");
+  }
+
+  const to = await deps.transporte.resolveDestino(orgId, canal, destino.telefone);
   if (!to) return falha("destino_invalido");
 
   const marca = await deps.db.marcaDaOrganizacao(orgId);
@@ -169,16 +249,29 @@ export async function aplicaAvisoDeProposta(deps: AvisoDePropostaDeps, row: Even
   } catch {
     /* o ledger é best-effort depois do envio — ver comentário acima */
   }
-  try {
-    await deps.db.registraJidDoAviso(orgId, to);
-  } catch {
-    /* idem */
+  // O JID só é registrado quando o destino é o número da EMPRESA: ele existe para
+  // o corte da ingestão reconhecer aquele chat como interno, e o celular de um
+  // vendedor que também conversa com o CRM não é interno (mesma decisão do aviso
+  // de caso).
+  if (destino.origem === "numero_da_empresa") {
+    try {
+      await deps.db.registraJidDoAviso(orgId, to);
+    } catch {
+      /* idem */
+    }
   }
   deps.audita({
     action: "proposal.aviso_whatsapp_enviado",
     organizationId: orgId,
     propostaId,
-    metadata: { canal: canalId, tentativas: tentativa, destino_mascarado: mascara(cfg.telefone_destino) },
+    metadata: {
+      canal: canalId,
+      tentativas: tentativa,
+      destino_mascarado: mascara(destino.telefone),
+      // O elo que decidiu — sem isso o aviso que foi para a pessoa errada não
+      // tem como ser explicado depois.
+      destino: destino.origem,
+    },
   });
   return { status: "ok", detail: `enviado canal=${canalId}` };
 }

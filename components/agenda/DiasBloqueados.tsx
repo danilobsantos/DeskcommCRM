@@ -104,8 +104,12 @@ function datasConsecutivas(inicio: string, fim: string, teto: number): string[] 
 export function DiasBloqueados({
   podeEditar,
   profissionais,
+  usuarioAtualId,
+  pessoas = [],
 }: {
   podeEditar: boolean;
+  usuarioAtualId?: string;
+  pessoas?: Array<{ id: string; nome: string }>;
   /**
    * Com a lista, vira o fechamento de PROFISSIONAL externo: só fecha (sem o
    * modo abrir), para um ou mais selecionados, num dia ou num período corrido.
@@ -118,7 +122,7 @@ export function DiasBloqueados({
   const modoProfissional = profissionais !== undefined;
   const [data, setData] = useState("");
   const [motivo, setMotivo] = useState("");
-  const [modo, setModo] = useState<"fechar" | "abrir">("fechar");
+  const [modo, setModo] = useState<"fechar" | "fechar-horas" | "abrir">("fechar");
   const [de, setDe] = useState("08:00");
   const [ate, setAte] = useState("12:00");
   const [repetirAte, setRepetirAte] = useState("");
@@ -127,9 +131,10 @@ export function DiasBloqueados({
   const [resultado, setResultado] = useState<{ criados: number; pulados: number } | null>(null);
 
   const abrindo = !modoProfissional && modo === "abrir";
+  const comFaixa = !modoProfissional && modo !== "fechar";
   // O CHECK do banco é `end_minute > start_minute`; barrar aqui troca um 422 por
   // um botão que não deixa errar.
-  const faixaInvalida = abrindo && emMinutos(ate) <= emMinutos(de);
+  const faixaInvalida = comFaixa && emMinutos(ate) <= emMinutos(de);
 
   const query = useQuery({
     queryKey: ["agenda", "excecoes"],
@@ -144,6 +149,7 @@ export function DiasBloqueados({
     modoProfissional ? e.provider_id != null : e.provider_id == null,
   );
   const nomeDoProfissional = new Map((profissionais ?? []).map((p) => [p.id, p.nome]));
+  const nomeDaPessoa = new Map(pessoas.map((p) => [p.id, p.nome]));
 
   const invalidar = () => {
     // A agenda também muda: um dia fechado tira horários da consulta.
@@ -152,7 +158,7 @@ export function DiasBloqueados({
 
   const criar = useMutation({
     mutationFn: async () => {
-      const faixa = abrindo
+      const faixa = comFaixa
         ? { start_minute: emMinutos(de), end_minute: emMinutos(ate) }
         : // Dia FECHADO é sempre inteiro — fechar meio dia é o caso de quem ABRE
           // o outro meio, e esse caminho é o de cima.
@@ -183,7 +189,11 @@ export function DiasBloqueados({
         `${dono ?? e.provider_id ?? ""}|${e.exception_date}|${e.start_minute}|${e.end_minute}|${e.is_unavailable}`;
       const jaTem = new Set(
         lista
-          .filter((e) => e.is_unavailable === !abrindo)
+          .filter(
+            (e) =>
+              e.is_unavailable === !abrindo &&
+              (modoProfissional || !usuarioAtualId || e.user_id === usuarioAtualId),
+          )
           .map((e) => chave(null, e)),
       );
       const novos = alvos.filter(
@@ -215,7 +225,12 @@ export function DiasBloqueados({
       setResultado(r);
       invalidar();
     },
-    onError: showApiError,
+    onError: async (error) => {
+      showApiError(error);
+      // O lote pode ter gravado as datas anteriores; reconcilia a lista antes
+      // de liberar a tentativa seguinte para ela pular só o que já existe.
+      await qc.invalidateQueries({ queryKey: ["agenda"] });
+    },
   });
 
   const remover = useMutation({
@@ -273,9 +288,18 @@ export function DiasBloqueados({
                 className="mt-1 rounded-md border p-2"
                 data-testid="modo-do-dia"
                 value={modo}
-                onChange={(e) => setModo(e.target.value === "abrir" ? "abrir" : "fechar")}
+                onChange={(e) =>
+                  setModo(
+                    e.target.value === "abrir"
+                      ? "abrir"
+                      : e.target.value === "fechar-horas"
+                        ? "fechar-horas"
+                        : "fechar",
+                  )
+                }
               >
                 <option value="fechar">{t("Fechar o dia")}</option>
+                <option value="fechar-horas">{t("Fechar só algumas horas")}</option>
                 <option value="abrir">{t("Abrir para atendimento")}</option>
               </select>
             </label>
@@ -293,7 +317,7 @@ export function DiasBloqueados({
               }}
             />
           </label>
-          {abrindo ? (
+          {comFaixa ? (
             <>
               <label className="block">
                 <span className="block text-sm">{t("Das")}</span>
@@ -359,8 +383,19 @@ export function DiasBloqueados({
             disabled={!data || criar.isPending || faixaInvalida || semAlvo}
             onClick={() => criar.mutate()}
           >
-            {abrindo ? t("Abrir este dia") : modoProfissional ? t("Fechar dias") : t("Fechar este dia")}
+            {abrindo
+              ? t("Abrir este dia")
+              : modoProfissional
+                ? t("Fechar dias")
+                : comFaixa
+                  ? t("Fechar estas horas")
+                  : t("Fechar este dia")}
           </Button>
+          {modo === "fechar-horas" ? (
+            <p className="w-full text-sm text-text-muted" data-testid="explica-fechar-horas">
+              {t("Nessas horas a agenda deixa de oferecer horários, para a equipe e para a IA. O resto do dia segue a jornada de sempre.")}
+            </p>
+          ) : null}
           {faixaInvalida ? (
             <p className="w-full text-sm text-destructive">
               {t("A hora final precisa ser maior que a inicial.")}
@@ -395,9 +430,13 @@ export function DiasBloqueados({
               <span>
                 {modoProfissional && e.provider_id
                   ? `${nomeDoProfissional.get(e.provider_id) ?? t("Profissional")} · `
-                  : ""}
+                  : !modoProfissional
+                    ? `${e.user_id === usuarioAtualId ? t("Você") : nomeDaPessoa.get(e.user_id ?? "") ?? t("Sem nome")} · `
+                    : ""}
                 {new Date(`${e.exception_date}T12:00:00`).toLocaleDateString()} · {faixa(e, t)}
-                {e.is_unavailable ? "" : ` · ${t("aberto excepcionalmente")}`}
+                {e.is_unavailable
+                  ? faixa(e, t) === t("o dia todo") ? "" : ` · ${t("fechado nessas horas")}`
+                  : ` · ${t("aberto excepcionalmente")}`}
                 {e.reason ? ` · ${e.reason}` : ""}
               </span>
               {podeEditar ? (
