@@ -202,6 +202,12 @@ chmod +x "$TMP/bin/docker" "$TMP/bin/crontab" "$TMP/bin/curl" "$TMP/bin/uname"
 export PATH="$TMP/bin:$PATH"
 unset DOCKER_LOG FAKE_STORE FAKE_CRONTAB WAHA_IMAGE WAHA_PULL_POLICY WAHA_IMAGE_PADRAO_DO_KIT 2>/dev/null || true
 
+# O nome de cada imagem vem do kit que está sendo testado, inclusive no fork.
+read -r REF_APP REF_WORKER REF_SCHEDULER REF_VOICE_AGENT < <(
+  source "$KIT/_common.sh"
+  printf '%s %s %s %s\n' "$IMG_APP" "$IMG_WORKER" "$IMG_SCHEDULER" "$IMG_VOICE_AGENT"
+)
+
 # ── Fixture ──────────────────────────────────────────────────────────────────
 # montar_fixture <raiz> <kit> <versão instalada> <versão alvo> <pull_policy>
 # Uma instalação de mentira: projeto com `.env`, compose, e um git descartável
@@ -215,9 +221,7 @@ unset DOCKER_LOG FAKE_STORE FAKE_CRONTAB WAHA_IMAGE WAHA_PULL_POLICY WAHA_IMAGE_
 montar_fixture() {
   local raiz="$1" kit="$2" atual="$3" alvo="$4" policy="$5"
   local kit_origem="${6:-$2}" linha_env="${7:-}"
-  local proj="$raiz/inst" ns
-  ns="$(sed -n 's/^IMG_NS="\(.*\)"$/\1/p' "$kit/_common.sh" | head -1)"
-  [ -n "$ns" ] || { echo "FATAL: não li IMG_NS de $kit/_common.sh" >&2; exit 1; }
+  local proj="$raiz/inst"
   mkdir -p "$proj/supabase"
   cp -RL "$kit_origem" "$proj/hostgator-setup-kit"
   printf 'services:\n  app:\n    image: ${APP_IMAGE:-x}\n' > "$proj/docker-compose.prod.yml"
@@ -226,13 +230,13 @@ montar_fixture() {
   # baseline" seria verdade por vacuidade.
   printf 'select 1;\n' > "$proj/supabase/baseline.sql"
   cat > "$proj/.env" <<ENV
-APP_IMAGE=$ns/deskcommcrm:$atual
+APP_IMAGE=$REF_APP:$atual
 APP_PULL_POLICY=$policy
-WORKER_IMAGE=$ns/deskcomm-worker:$atual
+WORKER_IMAGE=$REF_WORKER:$atual
 WORKER_PULL_POLICY=$policy
-SCHEDULER_IMAGE=$ns/deskcomm-scheduler:$atual
+SCHEDULER_IMAGE=$REF_SCHEDULER:$atual
 SCHEDULER_PULL_POLICY=$policy
-VOICE_AGENT_IMAGE=$ns/deskcomm-voice-agent:$atual
+VOICE_AGENT_IMAGE=$REF_VOICE_AGENT:$atual
 VOICE_AGENT_PULL_POLICY=$policy
 SUPABASE_DB_URL=postgresql://x/y
 NEXT_PUBLIC_APP_URL=https://crm.exemplo.com.br
@@ -280,6 +284,7 @@ mostrar_decisoes() {  # a ordem de chamadas que o sandbox viu
 caso_a1() {  # caso_a1 <kit> <raiz> → as provas são contadas nos contadores globais
   local kit="$1" raiz="$2"
   local proj="$raiz/inst" log="$raiz/docker.log"
+  local app_alvo="$REF_APP:1.122.0"
   local inicio="$PROVAS" inicio_falhas="$FALHAS"
   montar_fixture "$raiz" "$kit" 1.113.0 1.122.0 never
   rodar_kit "$proj" "$raiz/update.log" "$log" hostgator-setup-kit/update.sh --to v1.122.0 --force
@@ -287,15 +292,19 @@ caso_a1() {  # caso_a1 <kit> <raiz> → as provas são contadas nos contadores g
   printf '      rc do update.sh: %s\n' "$RC"
 
   igual "A1 · update.sh terminou com rc=0" 0 "$RC"
-  contem "A1 · o pull do APP foi feito na versão alvo (1.122.0)" "app" "$log"
+  contem "A1 · o log registrou a referência alvo do app" "$app_alvo" "$log"
   # A política do pull é a do download antecipado (#5580), e não a do `.env`:
   # o que se mede é que ela NÃO é o `never` herdado.
   afirmar "A1 · o app foi BAIXADO na versão alvo (policy diferente de never)" \
-    grep -qE 'pull  app +[^ ]*deskcommcrm:1\.122\.0 +policy=(missing|always) +→ BAIXADA' "$log"
+    awk -v imagem="$app_alvo" '
+      $1 == "pull" && $2 == "app" && $3 == imagem &&
+        $4 ~ /^policy=(missing|always)$/ && $6 == "BAIXADA" { baixou = 1 }
+      END { exit !baixou }
+    ' "$log"
   negar "A1 · o app NÃO foi pulado (Skipped)" \
     grep -qE 'pull  app .*→ SKIPPED' "$log"
   afirmar "A1 · o .env ficou coerente com o que foi puxado (APP_IMAGE=1.122.0)" \
-    grep -qxE "APP_IMAGE=[^=]*deskcommcrm:1\.122\.0" "$proj/.env"
+    grep -qxF "APP_IMAGE=$app_alvo" "$proj/.env"
   afirmar "A1 · o .env ficou coerente com o pull (APP_PULL_POLICY=missing)" \
     grep -qx "APP_PULL_POLICY=missing" "$proj/.env"
   afirmar "A1 · worker e scheduler também vieram (o sandbox mede o todo)" \
@@ -332,7 +341,7 @@ caso_a2() {
   afirmar "A2 · o never do operador continua no .env" \
     grep -qx "APP_PULL_POLICY=never" "$proj/.env"
   afirmar "A2 · e a imagem do operador não foi trocada" \
-    grep -qxE "APP_IMAGE=[^=]*deskcommcrm:1\.122\.0" "$proj/.env"
+    grep -qxF "APP_IMAGE=$REF_APP:1.122.0" "$proj/.env"
 
   [ "$PROVAS" -gt "$inicio" ] && [ "$FALHAS" -eq "$inicio_falhas" ]
 }
