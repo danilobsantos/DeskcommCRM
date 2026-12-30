@@ -59,6 +59,15 @@ exit 0
 DUBLO
 chmod +x "$WORK/bin/docker"
 
+# A prova dos moldes não depende do pré-voo de imagens do ARM. Esse caminho
+# tem fixtures de release e de registro em supabase-imagens-plataforma.test.sh.
+cat > "$WORK/bin/uname" <<'DUBLO'
+#!/usr/bin/env bash
+if [ "${1:-}" = "-m" ]; then printf 'x86_64\n'; exit 0; fi
+exec /usr/bin/uname "$@"
+DUBLO
+chmod +x "$WORK/bin/uname"
+
 # `install.sh`: o passo canônico (imagens, compose do CRM, bootstrap) é outro
 # teste. Aqui ele só prova que foi chamado — o que está sob prova é o que o
 # instalador de single-server grava ao redor dele.
