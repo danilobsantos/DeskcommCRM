@@ -3,7 +3,9 @@ name: ci
 on:
   pull_request:
   push:
-    branches: [main, production]
+    branches: [main]
+  # Em production, a publicação chama os gates para o mesmo SHA e aguarda os dois.
+  workflow_call:
 
 # O GITHUB_TOKEN destes jobs serve a `actions/checkout` (clone) e a
 # `actions/setup-node` (manifest de `actions/node-versions`, repo público) —

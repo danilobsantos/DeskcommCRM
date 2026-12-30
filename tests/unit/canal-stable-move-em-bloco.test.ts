@@ -116,34 +116,19 @@ describe("o canal `stable` move em bloco", () => {
     expect(corpo(publish, "promover-stable")).not.toMatch(/always\(\)/);
   });
 
-  it("as quatro imagens são conferidas E promovidas — o canal não anda pela metade nem aqui", () => {
-    const t = corpo(publish, "promover-stable");
-    const lacos = [...t.matchAll(/for img in ([^;]+); do/g)].map((m) =>
-      m[1]!.trim().split(/\s+/).sort(),
-    );
-    expect(
-      lacos,
-      "o job promover-stable deve ter dois `for img in ...`: conferir o conjunto, depois mover",
-    ).toHaveLength(2);
-    const esperadas = [...IMAGENS].sort();
-    for (const [i, imagens] of lacos.entries()) {
-      expect(imagens, `o laço #${i + 1} de promover-stable divergiu da matriz`).toEqual(esperadas);
+  it("a promoção só recebe os índices cujas duas arquiteturas já foram verificadas", () => {
+    const indices = corpo(publish, "juntar-manifestos");
+    const imagens = /for img in ([^;]+); do/.exec(indices)?.[1]?.trim().split(/\s+/).sort();
+    expect(imagens).toEqual([...IMAGENS].sort());
+    const saida = indices.indexOf(">> \"$GITHUB_OUTPUT\"");
+    for (const arch of ["amd64", "arm64"]) {
+      const verificacao = indices.indexOf(`manifesto_tem_plataforma "$ref" linux/${arch}`);
+      expect(verificacao).toBeGreaterThan(-1);
+      expect(verificacao).toBeLessThan(saida);
     }
-    expect(t).toContain('manifesto_tem_plataforma "${REGISTRY}/${dono}/${img}:${numero}" linux/arm64');
-  });
-
-  it("toda conferência de plataforma vem ANTES do primeiro ponteiro movido", () => {
-    // Conferir dentro do laço que move faz uma falha na 3ª imagem deixar a 1ª e
-    // a 2ª já em `stable` — o canal dividido da #488, agora por erro de rede.
-    const t = corpo(publish, "promover-stable");
-    const primeiroMove = t.indexOf("imagetools create");
-    const ultimaConferencia = t.lastIndexOf("manifesto_tem_plataforma");
-    expect(primeiroMove, "o job não move o canal").toBeGreaterThan(-1);
-    expect(ultimaConferencia, "o job não confere plataforma nenhuma").toBeGreaterThan(-1);
-    expect(
-      ultimaConferencia,
-      "há `manifesto_tem_plataforma` depois do primeiro `imagetools create`: o canal pode mover pela metade",
-    ).toBeLessThan(primeiroMove);
+    const promover = corpo(publish, "promover-stable");
+    expect(promover).toContain("MANIFESTOS: ${{ needs.juntar-manifestos.outputs.manifestos }}");
+    expect(promover).toContain('imagetools create --tag "${ref%@*}:stable" "$ref"');
   });
 
   it("a promoção REAPONTA o manifesto publicado, nunca reconstrói", () => {

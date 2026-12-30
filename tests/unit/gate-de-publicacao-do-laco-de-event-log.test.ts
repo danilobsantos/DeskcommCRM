@@ -162,8 +162,9 @@ describe("o gate de publicação das imagens de fundo (#604)", () => {
   // reprova qualquer outro `skipped`.
   it("só pula quando o PR não alcança nenhuma imagem", () => {
     const job = blocoDoJob(JOB_DE_FUNDO);
-    expect(job).toContain("if: needs.a-tag-veio-da-production.outputs.imagem == 'sim'");
-    expect(job).toMatch(/^\s{4}permissions:\n\s{6}contents: read$/m);
+    expect(job).toContain("needs.a-tag-veio-da-production.outputs.imagem == 'sim'");
+    expect(job).toContain("(github.event_name == 'pull_request' || needs.build-and-push.result == 'success')");
+    expect(job).toMatch(/^ {4}permissions:\n {6}contents: read\n {6}packages: read$/m);
   });
 
   it("o canal `stable` não anda sobre um worker/scheduler que não sobe", () => {

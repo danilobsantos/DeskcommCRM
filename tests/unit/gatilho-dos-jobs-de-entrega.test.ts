@@ -79,6 +79,10 @@ const GATILHO_ESPERADO: Record<string, { condicao: string | null; efeito: string
       "tag nasce, nenhuma imagem sai, `stable` congela, e a descoberta é um cliente " +
       "rodando `update.sh` e não recebendo nada.",
   },
+  "publish-image.yml::validar-production": {
+    condicao: "github.ref == 'refs/heads/production' && github.event_name != 'pull_request'",
+    efeito: "Executa a CI no mesmo SHA que pode mover as tags de production e acionar o Dokploy.",
+  },
   "publish-image.yml::a-tag-veio-da-production": {
     condicao: null,
     efeito:
@@ -100,7 +104,7 @@ const GATILHO_ESPERADO: Record<string, { condicao: string | null; efeito: string
       "não teriam o índice OCI de duas arquiteturas.",
   },
   "publish-image.yml::imagem-do-app-sobe": {
-    condicao: "needs.a-tag-veio-da-production.outputs.imagem == 'sim'",
+    condicao: "${{ !cancelled() && needs.a-tag-veio-da-production.outputs.imagem == 'sim' && (github.event_name == 'pull_request' || needs.build-and-push.result == 'success') }}",
     efeito:
       "Este job prova que a imagem do app BOOTA, não só que ela constrói. Só pula em PR que não " +
       "alcança artefatos de imagem; o agregador reprova qualquer outro `skipped`. Desligá-lo " +
@@ -124,7 +128,7 @@ const GATILHO_ESPERADO: Record<string, { condicao: string | null; efeito: string
   // Desligá-lo devolve exatamente esse buraco: a imagem publica, o canal anda,
   // e nada prova que o laço do event_log chegou a carregar.
   "publish-image.yml::imagens-de-fundo-sobem": {
-    condicao: "needs.a-tag-veio-da-production.outputs.imagem == 'sim'",
+    condicao: "${{ !cancelled() && needs.a-tag-veio-da-production.outputs.imagem == 'sim' && (github.event_name == 'pull_request' || needs.build-and-push.result == 'success') }}",
     efeito:
       "Este job prova que o worker BOOTA com o laço do event_log carregado e que o " +
       "scheduler tem o evento no crontab, além de construir o voice-agent em PR. Só pula em PR " +
@@ -142,7 +146,7 @@ const GATILHO_ESPERADO: Record<string, { condicao: string | null; efeito: string
   },
   "publish-image.yml::deploy-dokploy": {
     condicao:
-      "always() && github.event_name != 'pull_request' && needs.build-and-push.result == 'success' && needs.imagem-do-app-sobe.result == 'success' && needs.imagens-de-fundo-sobem.result == 'success' && needs.imagens-ok.result == 'success' && (needs.promover-stable.result == 'success' || needs.promover-stable.result == 'skipped')",
+      "github.ref == 'refs/heads/production' && github.event_name != 'pull_request' && needs.validar-production.result == 'success' && needs.imagens-ok.result == 'success'",
     efeito:
       "Este job aciona o deploy só depois dos gates de imagem e de boot. Desligá-lo deixa a publicação verde sem iniciar o deploy no Dokploy.",
   },

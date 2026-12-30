@@ -59,27 +59,29 @@ env:
 # Cancelamento da rodada superada: por JOB (os pesados), nunca no workflow nem
 # no agregador — razão medida e a tabela por evento no cabeçalho do ci.yml.
 #
-# NESTE workflow o push na `main` também cancela, e é a exceção deliberada à
-# tabela do ci.yml: o que o push na main produz aqui é `latest` (e `main`, e o
-# SHA-tag), e `latest` = topo da main. Medido em 18/09/2026: 38 das 86 runs na
-# fila eram deste workflow, 21 delas da main, ~14,6 min cada — e cada commit
-# novo da main contém o anterior. Build de 3 imagens para um ponteiro que a
-# rodada seguinte sobrescreve é vaga jogada fora.
+# Os builds, smokes e índices candidatos de um push na `production` podem ser
+# cancelados: outra revisão os substitui. A promoção e o webhook usam um grupo
+# próprio, sem cancelar o job que já começou a mover os ponteiros.
 #
 # Tag fica FORA do alcance por duas travas independentes: (1) o grupo de uma tag
-# é `…-refs/tags/vX.Y.Z`, único por versão, nunca o da main; (2) a condição exige
+# é `…-refs/tags/vX.Y.Z`, único por versão, nunca o da production; (2) a condição exige
 # `push` em `refs/heads/production` — push de tag tem `github.ref` `refs/tags/…` e dá
 # `false`. `workflow_dispatch` também dá `false`. `promover-stable` (só tag) e
 # `imagens-ok` (agregador) não têm grupo. Vigiado por
 # tests/unit/publicacao-cancela-so-o-que-se-supera.test.ts.
 
 jobs:
-  # Nenhuma tag publica sem estar CONTIDA na `main`.
+  validar-production:
+    if: github.ref == 'refs/heads/production' && github.event_name != 'pull_request'
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+      pull-requests: read
+
+  # Nenhuma tag publica sem estar CONTIDA na `production`.
   #
-  # `on: push: tags: ["v*"]` reage a tag de QUALQUER ramo, e nenhuma das três
-  # condições do canal `stable` (mais abaixo) olha procedência — nem o
-  # `type=semver`, que publica `X.Y.Z` do mesmo jeito. A branch protection não
-  # cobre isto: ela vale para a branch `main`, não para refs de tag.
+  # `on: push: tags: ["v*"]` reage a tag de QUALQUER ramo. A proteção de branch
+  # não verifica refs de tag; o compare faz essa verificação antes dos builds.
   #
   # E o alcance disso é o parque inteiro: `hostgator-setup-kit/agent.sh` oferece
   # a MAIOR tag `v*` a toda VPS instalada, sem olhar de onde ela veio. Este repo
@@ -109,7 +111,7 @@ jobs:
           sparse-checkout-cone-mode: false
 
       # `sim` constrói; `nao` pula os builds e o `imagens-ok` aceita o pulo.
-      # Fora de pull_request é SEMPRE `sim` — push na main e tag publicam, e
+      # Fora de pull_request é SEMPRE `sim` — push na production e tag publicam, e
       # publicar exige construir. Qualquer falha ao listar vira `sim` (constrói):
       # não saber o que mudou nunca pode virar "não precisa". A regra, e o
       # porquê de cada caminho, estão no cabeçalho do script.
@@ -152,13 +154,12 @@ jobs:
           fi
           estado=$(gh api "repos/${GITHUB_REPOSITORY}/compare/production...${GITHUB_SHA}" --jq .status)
           echo "compare production...${GITHUB_SHA} → ${estado}"
-          # `identical` = a tag é o topo da main; `behind` = está atrás dela, ou
-          # seja, contida. `ahead` e `diverged` são commit que a main não tem.
+          # `identical` = a tag é o topo de production; `behind` = está contida.
+          # `ahead` e `diverged` indicam commit que production não tem.
           case "$estado" in
             identical|behind) echo "ok: o commit da tag está contido na production" ;;
             *)
-              echo "::error::A tag ${GITHUB_REF_NAME} aponta para um commit que a main NÃO contém (${estado})."
-              echo "::error::Publicar isso entregaria ao parque instalado código que nunca passou pelo CI da main."
+              echo "::error::A tag ${GITHUB_REF_NAME} aponta para um commit que production não contém (${estado})."
               exit 1
               ;;
           esac
@@ -224,52 +225,23 @@ jobs:
       - name: Resolver APP_VERSION
         id: ver
         run: |
+          echo "imagem=${REGISTRY}/${GITHUB_REPOSITORY_OWNER,,}/${{ matrix.name }}" >> "$GITHUB_OUTPUT"
           if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
             echo "value=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
           else
             echo "value=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Docker metadata (tags/labels)
+      - name: Docker metadata (labels)
         id: meta
         uses: docker/metadata-action@v6
         with:
           images: ${{ env.REGISTRY }}/${{ github.repository_owner }}/${{ matrix.name }}
-          flavor: |
-            latest=false
-            suffix=-${{ matrix.arch }},onlatest=true
+          flavor: latest=false
           tags: |
             type=ref,event=branch
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
-            # `enable={{is_default_branch}}` NÃO basta: o metadata-action o
-            # considera verdadeiro também num push de TAG, então toda release
-            # movia `latest` junto. Isso apagava a distinção que a doutrina
-            # inteira depende — `latest` = topo da main, `stable` = última
-            # release — e fazia `latest` oscilar entre os dois.
-            type=raw,value=latest,enable=${{ github.ref_type == 'branch' && github.ref_name == 'production' }}
-            # `stable` NÃO sai daqui, e a razão é a issue #488. Ele já saiu: era
-            # mais um `type=raw` nesta lista, e por isso CADA imagem movia o
-            # canal sozinha, ao terminar, sem saber se as irmãs conseguiram.
-            # Medido no corte da v1.12.0 — o job do app morreu em `Set up
-            # Buildx`, antes de compilar coisa alguma, enquanto worker e
-            # scheduler seguiram e moveram o ponteiro:
-            #
-            #   conecta-app          1.12.0   404
-            #   conecta-app          stable   sha256:0235d02b…  ← 1.11.0
-            #   conecta-worker      stable   sha256:66c7bde4…  ← 1.12.0
-            #   conecta-scheduler   stable   sha256:ac6b87cc…  ← 1.12.0
-            #
-            # Quem instalasse por `stable` naquela janela recebia app 1.11.0 com
-            # worker e scheduler 1.12.0. `fail-fast: true` não resolveria: quando
-            # o app falhou, as irmãs JÁ tinham publicado e JÁ tinham movido o
-            # canal — abortá-las não desfaz o que foi publicado.
-            #
-            # Publicar por NÚMERO é o que continua aqui, e é seguro: `1.12.0`
-            # pode existir para uma imagem e não para outra sem prejuízo, porque
-            # ninguém instala por um número que o instalador não escreveu. Mover
-            # o CANAL é ato do job `promover-stable`, lá embaixo, quando o
-            # conjunto está completo.
           labels: |
             org.opencontainers.image.title=${{ matrix.title }}
 
@@ -284,11 +256,8 @@ jobs:
           file: ${{ matrix.dockerfile }}
           # Cada arquitetura compila no runner nativo; o job abaixo une os manifests.
           platforms: ${{ matrix.arch == 'arm64' && 'linux/arm64' || 'linux/amd64' }}
-          # PR de fork não tem permissão de escrita no GHCR, e publicar imagem
-          # de código não revisado seria pior que não gatear. Em PR: constrói
-          # (que é o gate) e descarta.
-          push: ${{ github.event_name != 'pull_request' }}
-          tags: ${{ steps.meta.outputs.tags }}
+          # Publica por digest: nenhuma arquitetura escreve uma tag compartilhada.
+          outputs: type=image,name=${{ steps.ver.outputs.imagem }},push-by-digest=true,name-canonical=true,push=true
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
             APP_VERSION=${{ steps.ver.outputs.value }}
@@ -308,15 +277,7 @@ jobs:
       # no OUTRO build — ChunkLoadError em `/login`, `/app/inbox` e Funis, com o
       # container subindo normal e o `/health` verde.
       #
-      # TRAVA DECLARADA, e não é contorno: a divergência só é observável DEPOIS que
-      # a imagem existe, e construir e publicar são o MESMO passo do
-      # build-push-action. O ponto mais cedo possível é este — mesmo job, logo
-      # depois do push, antes de `juntar-manifestos` e `promover-stable`, que
-      # dependem deste job pelo `if` padrão (success). Logo a tag MULTIARCH
-      # (`1.118.0`) e o canal `stable` NÃO chegam a existir: só a tag por
-      # arquitetura (`1.118.0-amd64`) foi empurrada, e essa nenhum self-hoster
-      # instala. Uma verificação "antes do push" aqui teria de olhar uma imagem
-      # que ainda não existe — seria um passo que finge medir.
+      # Só o digest existe neste ponto; nenhuma tag de instalação foi movida.
       - name: O BUILD_ID do servidor bate com o de .next/static?
         # Só o app tem `next build`; worker, scheduler e voice-agent não têm `.next`
         # e a sonda sairia 2 ("não deu para medir") — reprovaria a imagem certa.
@@ -330,10 +291,27 @@ jobs:
           # Pelo DIGEST: é exatamente o byte que este job empurrou, não uma tag que
           # outro run pode ter movido entretanto.
           bash scripts/verifica-build-id.sh \
-            "${{ env.REGISTRY }}/${{ github.repository_owner }}/${{ matrix.name }}@${{ steps.build.outputs.digest }}"
+            "${{ steps.ver.outputs.imagem }}@${{ steps.build.outputs.digest }}"
+
+      - name: Registrar o digest da imagem
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
+          printf '%s\n' "$DIGEST" > digest
+
+      # O escopo é o run (SHA fixo), não a tentativa: em "re-run failed jobs",
+      # as arquiteturas bem-sucedidas preservam seus artefatos.
+      - uses: actions/upload-artifact@v7
+        with:
+          name: digest-${{ matrix.name }}-${{ matrix.arch }}
+          path: digest
+          overwrite: true
+          if-no-files-found: error
 
   juntar-manifestos:
-    needs: [build-and-push]
+    needs: [build-and-push, imagem-do-app-sobe, imagens-de-fundo-sobem]
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     concurrency:
@@ -342,6 +320,8 @@ jobs:
     permissions:
       contents: read
       packages: write
+    outputs:
+      manifestos: ${{ steps.indices.outputs.manifestos }}
     steps:
       - uses: actions/checkout@v7
 
@@ -355,37 +335,71 @@ jobs:
       - name: Set up Buildx
         uses: docker/setup-buildx-action@v4
 
-      - name: Resolver tags das imagens
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: digest-*
+          path: digests
+
+      - name: Unir os digests AMD64 e ARM64 de cada imagem
+        id: indices
+        run: |
+          set -euo pipefail
+          source hostgator-setup-kit/_manifestos.sh
+          dono="${GITHUB_REPOSITORY_OWNER,,}"
+          manifesto_lista=$(mktemp)
+          for img in conecta-app conecta-worker conecta-scheduler conecta-voice-agent; do
+            imagem="${REGISTRY}/${dono}/${img}"
+            amd64=$(cat "digests/digest-${img}-amd64/digest")
+            arm64=$(cat "digests/digest-${img}-arm64/digest")
+            [[ "$amd64" =~ ^sha256:[a-f0-9]{64}$ && "$arm64" =~ ^sha256:[a-f0-9]{64}$ ]]
+            # Tag exclusiva só para armazenar o índice; as promoções recebem o digest.
+            docker buildx imagetools create \
+              --tag "${imagem}:run-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+              --metadata-file "${RUNNER_TEMP}/indice.json" \
+              "${imagem}@${amd64}" "${imagem}@${arm64}"
+            digest=$(jq -er '."containerimage.descriptor".digest | select(test("^sha256:[a-f0-9]{64}$"))' "${RUNNER_TEMP}/indice.json")
+            ref="${imagem}@${digest}"
+            manifesto_tem_plataforma "$ref" linux/amd64
+            manifesto_tem_plataforma "$ref" linux/arm64
+            printf '%s\n' "$ref" >> "$manifesto_lista"
+          done
+          manifestos=$(jq -Rsc 'split("\n")[:-1]' "$manifesto_lista")
+          echo "manifestos=$manifestos" >> "$GITHUB_OUTPUT"
+
+      - name: Resolver tags da release ou da branch de dispatch
+        if: github.ref != 'refs/heads/production'
         id: meta
         uses: docker/metadata-action@v6
         with:
-          images: |
-            ${{ env.REGISTRY }}/${{ github.repository_owner }}/conecta-app
-            ${{ env.REGISTRY }}/${{ github.repository_owner }}/conecta-worker
-            ${{ env.REGISTRY }}/${{ github.repository_owner }}/conecta-scheduler
-            ${{ env.REGISTRY }}/${{ github.repository_owner }}/conecta-voice-agent
           flavor: latest=false
           tags: |
             type=ref,event=branch
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest,enable=${{ github.ref_type == 'branch' && github.ref_name == 'production' }}
 
-      - name: Unir AMD64 e ARM64 em cada tag
+      - name: Publicar as tags da release ou da branch de dispatch
+        if: github.ref != 'refs/heads/production'
         env:
           TAGS: ${{ steps.meta.outputs.tags }}
+          MANIFESTOS: ${{ steps.indices.outputs.manifestos }}
         run: |
           set -euo pipefail
-          source hostgator-setup-kit/_manifestos.sh
-          while IFS= read -r tag; do
-            [ -n "$tag" ] || continue
-            docker buildx imagetools create \
-              --tag "$tag" \
-              "${tag}-amd64" \
-              "${tag}-arm64"
-            manifesto_tem_plataforma "$tag" linux/amd64
-            manifesto_tem_plataforma "$tag" linux/arm64
-          done <<< "$TAGS"
+          refs=$(jq -er '.[]' <<< "$MANIFESTOS")
+          [ -n "$TAGS" ] || { echo "::error::Nenhuma tag de imagem foi resolvida"; exit 1; }
+          while IFS= read -r ref; do
+            imagem="${ref%@*}"
+            destinos=()
+            while IFS= read -r tag; do
+              # Dispatch de outra branch não pode tomar um canal reservado.
+              case "$tag" in
+                latest|production|stable|run-*) continue ;;
+              esac
+              destinos+=(--tag "${imagem}:${tag}")
+            done <<< "$TAGS"
+            if [ "${#destinos[@]}" -gt 0 ]; then
+              docker buildx imagetools create "${destinos[@]}" "$ref"
+            fi
+          done <<< "$refs"
 
   # A imagem do app CONSTRÓI e MORRE ao subir? Este job existe porque isso
   # aconteceu: `next@16.3.1` passou a resolver `@swc/helpers` por ESM, o file
@@ -403,12 +417,9 @@ jobs:
   # `imagem=nao`, que fora de pull_request é impossível). O `imagens-ok` aceita
   # esse pulo só nessa condição.
   imagem-do-app-sobe:
-    needs: [a-tag-veio-da-production]
-    if: needs.a-tag-veio-da-production.outputs.imagem == 'sim'
-    # Executor próprio SÓ em PR de branch deste repo (EXECUTOR_PROPRIO=ligado).
-    # Na `main` e em tag esta imagem vira a que o parque instala: ela se constrói
-    # nas máquinas do GitHub, nunca numa máquina nossa. Guarda contra fork:
-    # comentário do e2e-parte no e2e.yml.
+    needs: [a-tag-veio-da-production, build-and-push]
+    # Em PR só há build local; nos outros eventos o smoke mede o digest publicado.
+    if: ${{ !cancelled() && needs.a-tag-veio-da-production.outputs.imagem == 'sim' && (github.event_name == 'pull_request' || needs.build-and-push.result == 'success') }}
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     strategy:
       fail-fast: false
@@ -423,15 +434,18 @@ jobs:
       cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/production') }}
     permissions:
       contents: read
+      packages: read
     steps:
       - uses: actions/checkout@v7
 
       # Espelho primeiro, Docker Hub de reserva: razão e medição no cabeçalho
       # da action. Só nos jobs que gateiam PR; a publicação não muda.
       - name: Set up Buildx
+        if: github.event_name == 'pull_request'
         uses: ./.github/actions/buildx-pelo-espelho
 
       - name: Build local da imagem do app (sem push)
+        if: github.event_name == 'pull_request'
         uses: docker/build-push-action@v7
         with:
           context: .
@@ -443,15 +457,32 @@ jobs:
           build-args: |
             APP_VERSION=smoke
             NODE_HEAP_MB=6144
-          # Mesmo escopo de cache do build-and-push: as camadas são idênticas,
-          # então na prática este job reaproveita aquele build em vez de repeti-lo.
           cache-from: |
             type=gha,scope=conecta-app-${{ matrix.arch }}
             type=gha,scope=conecta-app
-          # Em PR o build-and-push não roda, então quem grava o cache do PR é
-          # este job — sem isto o segundo push do mesmo PR reconstruiria do
-          # zero. Fora de PR continua só lendo: quem grava é o build-and-push.
-          cache-to: ${{ github.event_name == 'pull_request' && format('type=gha,mode=max,scope=conecta-app-{0}', matrix.arch) || '' }}
+          cache-to: type=gha,mode=max,scope=conecta-app-${{ matrix.arch }}
+
+      - uses: actions/download-artifact@v8
+        if: github.event_name != 'pull_request'
+        with:
+          name: digest-conecta-app-${{ matrix.arch }}
+
+      - uses: docker/login-action@v4
+        if: github.event_name != 'pull_request'
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Carregar o digest do app para o smoke
+        if: github.event_name != 'pull_request'
+        run: |
+          set -euo pipefail
+          digest=$(cat digest)
+          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          ref="${REGISTRY}/${GITHUB_REPOSITORY_OWNER,,}/conecta-app@${digest}"
+          docker pull --platform "${{ matrix.platform }}" "$ref"
+          docker tag "$ref" conecta-smoke:pr
 
       # A MESMA verificação do `build-and-push`, aqui porque este é o único lugar
       # em que a imagem é materializada SEM publicar nada — e o único em que um PR
@@ -460,6 +491,7 @@ jobs:
       # então "o container chega a servir" não enxerga este defeito — ele só aparece
       # quando o browser pede um chunk.
       - name: O BUILD_ID do servidor bate com o de .next/static?
+        if: github.event_name == 'pull_request'
         env:
           # Mesmo teto do `ci.yml` para workflow que constrói imagem.
           NODE_OPTIONS: --max-old-space-size=6144
@@ -583,8 +615,6 @@ jobs:
       # fora do repo, muda num clique e não passa por PR.
       packages: write
     steps:
-      - uses: actions/checkout@v7
-
       - name: Log in to GHCR
         uses: docker/login-action@v4
         with:
@@ -592,33 +622,21 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - uses: docker/setup-buildx-action@v4
+
       - name: Apontar `stable` para esta versão, em todas as imagens do conjunto
         env:
           VERSAO: ${{ github.ref_name }}
+          MANIFESTOS: ${{ needs.juntar-manifestos.outputs.manifestos }}
         run: |
           set -euo pipefail
-          source hostgator-setup-kit/_manifestos.sh
-          # `imagetools create` REAPONTA o índice que já foi publicado — não
-          # reconstrói. Reconstruir o mesmo commit dá um digest DIFERENTE (foi o
-          # que fez `stable` e `1.3.0` divergirem com o mesmo `revision`), e aí o
-          # canal deixaria de ser o mesmo manifesto que a versão.
-          dono=$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')
-          numero="${VERSAO#v}"
-          # Confere o conjunto INTEIRO antes de mover QUALQUER ponteiro. Conferir
-          # dentro do laço de mover deixava uma falha na 3ª imagem com app e
-          # worker já em `stable` — o canal dividido da #488.
-          for img in conecta-app conecta-worker conecta-scheduler conecta-voice-agent; do
-            manifesto_tem_plataforma "${REGISTRY}/${dono}/${img}:${numero}" linux/amd64
-            manifesto_tem_plataforma "${REGISTRY}/${dono}/${img}:${numero}" linux/arm64
-          done
-          for img in conecta-app conecta-worker conecta-scheduler conecta-voice-agent; do
-            echo "::group::${img}"
-            docker buildx imagetools create \
-              --tag "${REGISTRY}/${dono}/${img}:stable" \
-              "${REGISTRY}/${dono}/${img}:${numero}"
-            echo "::endgroup::"
-          done
-          echo "stable agora aponta para ${numero} em todas as imagens do conjunto"
+          # O job anterior conferiu TODAS as plataformas e publicou a versão com
+          # estes mesmos índices. Não resolve de novo uma tag no registro.
+          refs=$(jq -er '.[]' <<< "$MANIFESTOS")
+          while IFS= read -r ref; do
+            docker buildx imagetools create --tag "${ref%@*}:stable" "$ref"
+          done <<< "$refs"
+          echo "stable agora aponta para ${VERSAO#v} em todas as imagens do conjunto"
 
   # As imagens de FUNDO sobem — e o laço do event_log CARREGA? (issue #604)
   #
@@ -655,12 +673,8 @@ jobs:
   # já exige: nenhum check obrigatório novo — a proteção da main não passa a
   # esperar um nome que ninguém produz.
   imagens-de-fundo-sobem:
-    needs: [a-tag-veio-da-production]
-    if: needs.a-tag-veio-da-production.outputs.imagem == 'sim'
-    # Executor próprio SÓ em PR de branch deste repo (EXECUTOR_PROPRIO=ligado).
-    # Na `main` e em tag esta imagem vira a que o parque instala: ela se constrói
-    # nas máquinas do GitHub, nunca numa máquina nossa. Guarda contra fork:
-    # comentário do e2e-parte no e2e.yml.
+    needs: [a-tag-veio-da-production, build-and-push]
+    if: ${{ !cancelled() && needs.a-tag-veio-da-production.outputs.imagem == 'sim' && (github.event_name == 'pull_request' || needs.build-and-push.result == 'success') }}
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     strategy:
       fail-fast: false
@@ -673,20 +687,20 @@ jobs:
     concurrency:
       group: ${{ github.workflow }}-imagens-de-fundo-sobem-${{ matrix.arch }}-${{ github.event.pull_request.number || github.ref }}${{ github.event_name == 'pull_request' && github.run_attempt != '1' && format('-reentrada-{0}', github.event.pull_request.head.sha) || '' }}${{ github.event_name == 'push' && github.ref == 'refs/heads/production' && github.run_attempt != '1' && format('-reentrada-{0}', github.sha) || '' }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/production') }}
-    # Só leitura, explícita: sem o bloco o GITHUB_TOKEN herda o default do
-    # REPOSITÓRIO — configuração que vive fora do repo, muda num clique e não
-    # passa por PR. Mesma razão do `permissions:` dos outros jobs.
     permissions:
       contents: read
+      packages: read
     steps:
       - uses: actions/checkout@v7
 
       # Espelho primeiro, Docker Hub de reserva: razão e medição no cabeçalho
       # da action. Só nos jobs que gateiam PR; a publicação não muda.
       - name: Set up Buildx
+        if: github.event_name == 'pull_request'
         uses: ./.github/actions/buildx-pelo-espelho
 
       - name: Build local da imagem do worker (sem push)
+        if: github.event_name == 'pull_request'
         uses: docker/build-push-action@v7
         with:
           context: .
@@ -695,18 +709,13 @@ jobs:
           push: false
           load: true
           tags: conecta-worker:pr
-          # Mesmo escopo de cache do build-and-push, por imagem. Os dois jobs
-          # correm em PARALELO, então o cache costuma estar frio no primeiro run
-          # de um push e quente nos seguintes — "reaproveita aquele build" só
-          # vale a partir do segundo. Medido em 16/09/2026 no primeiro run deste
-          # gate: manifesto importado, camadas reconstruídas.
           cache-from: |
-            type=gha,scope=conecta-app-worker-${{ matrix.arch }}
-            type=gha,scope=conecta-app-worker
-          # Mesma razão do job do app: em PR, quem grava o cache é este job.
-          cache-to: ${{ github.event_name == 'pull_request' && format('type=gha,mode=max,scope=conecta-app-worker-{0}', matrix.arch) || '' }}
+            type=gha,scope=conecta-worker-${{ matrix.arch }}
+            type=gha,scope=conecta-worker
+          cache-to: type=gha,mode=max,scope=conecta-worker-${{ matrix.arch }}
 
       - name: Build local da imagem do scheduler (sem push)
+        if: github.event_name == 'pull_request'
         uses: docker/build-push-action@v7
         with:
           context: .
@@ -716,9 +725,9 @@ jobs:
           load: true
           tags: conecta-scheduler:pr
           cache-from: |
-            type=gha,scope=conecta-app-scheduler-${{ matrix.arch }}
-            type=gha,scope=conecta-app-scheduler
-          cache-to: ${{ github.event_name == 'pull_request' && format('type=gha,mode=max,scope=conecta-app-scheduler-{0}', matrix.arch) || '' }}
+            type=gha,scope=conecta-scheduler-${{ matrix.arch }}
+            type=gha,scope=conecta-scheduler
+          cache-to: type=gha,mode=max,scope=conecta-scheduler-${{ matrix.arch }}
 
       # A QUARTA imagem (módulo opcional de telefonia, #677). Ela entrou na
       # `main` sem nunca ter sido construída: `build-and-push` tem a matriz com
@@ -729,6 +738,7 @@ jobs:
       # travada. `tests/unit/toda-imagem-publicada-constroi-em-pr.test.ts`
       # compara a matriz com os builds de PR e reprova quem esquecer a próxima.
       - name: Build local da imagem do agente de voz (sem push)
+        if: github.event_name == 'pull_request'
         uses: docker/build-push-action@v7
         with:
           context: .
@@ -738,9 +748,34 @@ jobs:
           load: true
           tags: conecta-voice-agent:pr
           cache-from: |
-            type=gha,scope=conecta-app-voice-agent-${{ matrix.arch }}
-            type=gha,scope=conecta-app-voice-agent
-          cache-to: ${{ github.event_name == 'pull_request' && format('type=gha,mode=max,scope=conecta-app-voice-agent-{0}', matrix.arch) || '' }}
+            type=gha,scope=conecta-voice-agent-${{ matrix.arch }}
+            type=gha,scope=conecta-voice-agent
+          cache-to: type=gha,mode=max,scope=conecta-voice-agent-${{ matrix.arch }}
+
+      - uses: actions/download-artifact@v8
+        if: github.event_name != 'pull_request'
+        with:
+          pattern: digest-*-${{ matrix.arch }}
+          path: digests
+
+      - uses: docker/login-action@v4
+        if: github.event_name != 'pull_request'
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Carregar os digests de fundo para o smoke
+        if: github.event_name != 'pull_request'
+        run: |
+          set -euo pipefail
+          for img in conecta-worker conecta-scheduler conecta-voice-agent; do
+            digest=$(cat "digests/digest-${img}-${{ matrix.arch }}/digest")
+            [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+            ref="${REGISTRY}/${GITHUB_REPOSITORY_OWNER,,}/${img}@${digest}"
+            docker pull --platform "${{ matrix.platform }}" "$ref"
+            docker tag "$ref" "${img}:pr"
+          done
 
       - name: O agente de voz abre AudioSocket no runner nativo?
         run: bash scripts/sonda-voice-agent-na-imagem.sh conecta-voice-agent:pr
@@ -1020,35 +1055,63 @@ jobs:
             [ "$FUNDO" = "success" ]
           fi
   deploy-dokploy:
-    needs: [build-and-push, imagem-do-app-sobe, imagens-de-fundo-sobem, promover-stable, imagens-ok]
-    if: always() && github.event_name != 'pull_request' && needs.build-and-push.result == 'success' && needs.imagem-do-app-sobe.result == 'success' && needs.imagens-de-fundo-sobem.result == 'success' && needs.imagens-ok.result == 'success' && (needs.promover-stable.result == 'success' || needs.promover-stable.result == 'skipped')
+    needs: [validar-production, juntar-manifestos, imagens-ok]
+    if: github.ref == 'refs/heads/production' && github.event_name != 'pull_request' && needs.validar-production.result == 'success' && needs.imagens-ok.result == 'success'
     runs-on: ubuntu-latest
-    permissions: {}
+    concurrency:
+      group: publicar-e-implantar-production
+      cancel-in-progress: false
+      # Uma rodada antiga que chegar mais tarde não pode desalojar a nova da fila.
+      queue: max
+    permissions:
+      contents: read
+      packages: write
     steps:
-      - name: Acionar webhook de deploy no Dokploy
+      - uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Promover índices e acionar o Dokploy se o SHA ainda for o topo de production
         env:
           DOKPLOY_WEBHOOK_SECRET: ${{ secrets.DOKPLOY_DEPLOY_WEBHOOK }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MANIFESTOS: ${{ needs.juntar-manifestos.outputs.manifestos }}
         run: |
           set -euo pipefail
+          [ "$GITHUB_REF" = "refs/heads/production" ] || exit 0
+          conferir_topo() {
+            local topo
+            topo=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/production" --jq .object.sha)
+            [[ "$topo" =~ ^[a-f0-9]{40}$ ]]
+            if [ "$topo" != "$GITHUB_SHA" ]; then
+              echo "::notice::Production agora está em ${topo}; ignorando ${GITHUB_SHA}."
+              exit 0
+            fi
+          }
+
+          refs=$(jq -er '.[]' <<< "$MANIFESTOS")
+          conferir_topo
           if [ -z "${DOKPLOY_WEBHOOK_SECRET:-}" ]; then
             echo "::error::Secret DOKPLOY_DEPLOY_WEBHOOK não configurado no repositório."
-            echo "Configure o secret em Settings > Secrets and variables > Actions > DOKPLOY_DEPLOY_WEBHOOK"
             exit 1
           fi
-          BRANCH_NAME="production"
-          if [ "${{ github.ref_type }}" = "branch" ]; then
-            BRANCH_NAME="${{ github.ref_name }}"
-          fi
+          while IFS= read -r ref; do
+            imagem="${ref%@*}"
+            docker buildx imagetools create --tag "${imagem}:production" --tag "${imagem}:latest" "$ref"
+          done <<< "$refs"
 
-          echo "Disparando deploy no Dokploy para a branch: $BRANCH_NAME..."
-          status=$(curl -s -o /tmp/dokploy_response.txt -w "%{http_code}" -X POST \
+          # A branch pode avançar enquanto o GHCR recebe os quatro índices.
+          conferir_topo
+          status=$(curl -sS --max-time 30 -o /dev/null -w "%{http_code}" -X POST \
             -H "Content-Type: application/json" \
             -H "X-GitHub-Event: push" \
-            -d "{\"ref\":\"refs/heads/$BRANCH_NAME\",\"after\":\"${GITHUB_SHA}\",\"head_commit\":{\"id\":\"${GITHUB_SHA}\",\"message\":\"Deploy automatico da branch $BRANCH_NAME via GitHub Actions\"}}" \
+            -d "{\"ref\":\"refs/heads/production\",\"after\":\"${GITHUB_SHA}\",\"head_commit\":{\"id\":\"${GITHUB_SHA}\",\"message\":\"Deploy automatico da branch production via GitHub Actions\"}}" \
             "$DOKPLOY_WEBHOOK_SECRET")
           echo "Status HTTP do Dokploy: $status"
-          cat /tmp/dokploy_response.txt || true
-          echo ""
           if [ "$status" -ge 200 ] && [ "$status" -lt 300 ]; then
             echo "Deploy iniciado com sucesso no Dokploy!"
           else

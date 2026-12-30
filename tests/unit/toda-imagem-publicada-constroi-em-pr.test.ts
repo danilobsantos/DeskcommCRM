@@ -133,18 +133,6 @@ describe("toda imagem publicada é construída em PR", () => {
     expect(fundo).toContain("/etc/crontabs/root");
   });
 
-  it("as quatro imagens Conecta são verificadas antes de mover stable", () => {
-    const promover = recorteDoJob(yml, "promover-stable").job;
-    expect(promover).toContain("source hostgator-setup-kit/_manifestos.sh");
-    expect(promover).toContain(
-      "for img in conecta-app conecta-worker conecta-scheduler conecta-voice-agent; do",
-    );
-    expect(promover).toContain('manifesto_tem_plataforma "${REGISTRY}/${dono}/${img}:${numero}" linux/amd64');
-    expect(promover.indexOf('manifesto_tem_plataforma "${REGISTRY}/${dono}/${img}:${numero}" linux/amd64')).toBeLessThan(
-      promover.indexOf("docker buildx imagetools create"),
-    );
-  });
-
   it("a matriz gera um job por imagem e arquitetura", () => {
     const jobs = jobsDaMatriz();
     const pares = new Set(jobs.map((j) => `${j.name ?? "?"} ${j.dockerfile ?? "?"}`));
@@ -174,7 +162,25 @@ describe("toda imagem publicada é construída em PR", () => {
 
   it("cada build publicado usa o namespace conecta-* e só publica fora de PR", () => {
     const { job } = recorteDoJob(yml, "build-and-push");
-    expect(job).toContain("push: ${{ github.event_name != 'pull_request' }}");
+    expect(job).toMatch(/^ {4}if: github.event_name != 'pull_request'$/m);
+    expect(job).toContain("push-by-digest=true,name-canonical=true,push=true");
+    expect(job).not.toMatch(/^\s+tags: \$\{\{ steps\.meta\.outputs\.tags \}\}/m);
     expect(jobsDaMatriz().every((j) => /^conecta-/.test(j.name ?? ""))).toBe(true);
+  });
+
+  it("os smokes e os índices usam os digests dos builds da própria rodada", () => {
+    const build = recorteDoJob(yml, "build-and-push").job;
+    expect(build).toContain("DIGEST: ${{ steps.build.outputs.digest }}");
+    expect(build).toContain("name: digest-${{ matrix.name }}-${{ matrix.arch }}");
+    for (const nome of ["imagem-do-app-sobe", "imagens-de-fundo-sobem"]) {
+      const smoke = recorteDoJob(yml, nome).job;
+      expect(smoke).toContain('docker pull --platform "${{ matrix.platform }}" "$ref"');
+      expect(smoke).toContain("@${digest}");
+    }
+    const juntar = recorteDoJob(yml, "juntar-manifestos").job;
+    expect(juntar).toContain("needs: [build-and-push, imagem-do-app-sobe, imagens-de-fundo-sobem]");
+    expect(juntar).toContain('cat "digests/digest-${img}-amd64/digest"');
+    expect(juntar).toContain('cat "digests/digest-${img}-arm64/digest"');
+    expect(juntar).toContain('"${imagem}@${amd64}" "${imagem}@${arm64}"');
   });
 });
