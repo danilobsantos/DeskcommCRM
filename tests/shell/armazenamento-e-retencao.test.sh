@@ -29,12 +29,11 @@ set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 KIT_DIR="$ROOT/hostgator-setup-kit"
-# O namespace das imagens vem da FONTE (`_common.sh`), como no resto da suíte:
-# escrever `ghcr.io/...` à mão aqui reprova a catraca de
-# `tests/unit/namespace-das-imagens.test.ts`, e um publicador diferente do nosso
-# (fork) ficaria com o teste reprovando sem ter quebrado nada.
-NS="$(sed -n 's/^IMG_NS="\(.*\)"$/\1/p' "$KIT_DIR/_common.sh" | head -1)"
-[ -n "$NS" ] || { echo "não consegui ler IMG_NS de _common.sh" >&2; exit 1; }
+# O namespace e os nomes vêm do kit: um fork pode ter um publicador e imagens próprios.
+read -r REF_APP REF_WORKER REF_SCHEDULER REF_VOICE_AGENT < <(
+  source "$KIT_DIR/_common.sh"
+  printf '%s %s %s %s\n' "$IMG_APP" "$IMG_WORKER" "$IMG_SCHEDULER" "$IMG_VOICE_AGENT"
+) || exit 1
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
@@ -92,16 +91,16 @@ PROJ="$WORK/proj"
 mkdir -p "$PROJ/backups"
 : > "$PROJ/docker-compose.prod.yml"
 cat > "$PROJ/.env" <<ENV
-APP_IMAGE="$NS/deskcommcrm:1.115.0"
-WORKER_IMAGE="$NS/deskcomm-worker:1.115.0"
-SCHEDULER_IMAGE="$NS/deskcomm-scheduler:1.115.0"
-VOICE_AGENT_IMAGE="$NS/deskcomm-voice-agent:1.115.0"
+APP_IMAGE="$REF_APP:1.115.0"
+WORKER_IMAGE="$REF_WORKER:1.115.0"
+SCHEDULER_IMAGE="$REF_SCHEDULER:1.115.0"
+VOICE_AGENT_IMAGE="$REF_VOICE_AGENT:1.115.0"
 ENV
 
 # A "volta": a versão que o update anterior deixou no snapshot. É ela que a
 # poda tem de preservar junto com a atual.
 cat > "$PROJ/.deskcomm-env-antes-do-update" <<ENV
-APP_IMAGE="$NS/deskcommcrm:1.114.0"
+APP_IMAGE="$REF_APP:1.114.0"
 ENV
 
 runner() {  # runner <arquivo> : fonte das funções, com o projeto como cwd
@@ -225,15 +224,16 @@ printf '\n▶ 4. Poda conservadora de imagens\n'
 : > "$DOCKER_LOG"
 export FAKE_IMAGE_LIST="$WORK/imagens.txt"
 cat > "$FAKE_IMAGE_LIST" <<LIST
-$NS/deskcommcrm:1.108.0
-$NS/deskcommcrm:1.110.0
-$NS/deskcommcrm:1.114.0
-$NS/deskcommcrm:1.115.0
-$NS/deskcommcrm:stable
-$NS/deskcomm-worker:1.108.0
-$NS/deskcomm-worker:1.115.0
+$REF_APP:1.108.0
+$REF_APP:1.110.0
+$REF_APP:1.114.0
+$REF_APP:1.115.0
+$REF_APP:stable
+$REF_WORKER:1.108.0
+$REF_WORKER:1.115.0
+devlikeapro/waha:latest-2026.9.2
 LIST
-export FAKE_IMAGE_USED="$NS/deskcomm-worker:1.108.0"
+export FAKE_IMAGE_USED="$REF_WORKER:1.108.0"
 
 poda="$WORK/poda.sh"
 runner "$poda"
@@ -251,12 +251,12 @@ check "NUNCA com --all" nao_tem "$DOCKER_LOG" "--all"
 check "nunca docker system prune" nao_tem "$DOCKER_LOG" "system prune"
 check "uma chamada só de prune (sem laço)" [ "$(grep -c 'image prune' "$DOCKER_LOG")" -eq 1 ]
 
-check "removeu a versão antiga do app" tem "$DOCKER_LOG" "image rm $NS/deskcommcrm:1.108.0"
-check "removeu a outra versão antiga" tem "$DOCKER_LOG" "image rm $NS/deskcommcrm:1.110.0"
-check "preservou a versão ATUAL" nao_tem "$DOCKER_LOG" "rm $NS/deskcommcrm:1.115.0"
-check "preservou a versão da VOLTA" nao_tem "$DOCKER_LOG" "rm $NS/deskcommcrm:1.114.0"
-check "preservou o canal móvel stable" nao_tem "$DOCKER_LOG" "rm $NS/deskcommcrm:stable"
-check "preservou imagem usada por contêiner parado" nao_tem "$DOCKER_LOG" "rm $NS/deskcomm-worker:1.108.0"
+check "removeu a versão antiga do app" tem "$DOCKER_LOG" "image rm $REF_APP:1.108.0"
+check "removeu a outra versão antiga" tem "$DOCKER_LOG" "image rm $REF_APP:1.110.0"
+check "preservou a versão ATUAL" nao_tem "$DOCKER_LOG" "rm $REF_APP:1.115.0"
+check "preservou a versão da VOLTA" nao_tem "$DOCKER_LOG" "rm $REF_APP:1.114.0"
+check "preservou o canal móvel stable" nao_tem "$DOCKER_LOG" "rm $REF_APP:stable"
+check "preservou imagem usada por contêiner parado" nao_tem "$DOCKER_LOG" "rm $REF_WORKER:1.108.0"
 check "não tocou em imagem de terceiros" nao_tem "$DOCKER_LOG" "image rm devlikeapro"
 check "a saída diz o que foi removido" tem <(printf '%s' "$saida") "imagem antiga removida"
 
@@ -265,7 +265,7 @@ printf '\n▶ 4b. Falha da poda não aborta\n'
 saida="$(FAKE_PRUNE_FAIL=1 bash "$poda" 2>&1)"; rc=$?
 check "RC 0 mesmo com a poda falhando" [ "$rc" -eq 0 ]
 check "o aviso aparece para o operador" tem <(printf '%s' "$saida") "poda de camadas soltas não rodou"
-check "e a poda das nossas imagens segue" tem "$DOCKER_LOG" "image rm $NS/deskcommcrm:1.108.0"
+check "e a poda das nossas imagens segue" tem "$DOCKER_LOG" "image rm $REF_APP:1.108.0"
 
 printf '\n▶ 4c. Poda desligável pelo .env\n'
 : > "$DOCKER_LOG"
