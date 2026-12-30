@@ -111637,10 +111637,24 @@ notify pgrst,'reload schema';
 
 
 -- A fila geral do Google também precisa enxergar reservas de providers.
-drop index if exists public.calendar_appointments_pendente_no_google_idx;
-create index if not exists calendar_appointments_pendente_no_google_idx
- on public.calendar_appointments(google_next_attempt_at)
- where needs_google_push and (owner_user_id is not null or provider_id is not null);
+-- A 0225 já preserva a chave final; só substitua o índice se a definição ainda divergir.
+do $$
+begin
+  if not exists (
+    select 1 from pg_index
+    where indexrelid = to_regclass('public.calendar_appointments_pendente_no_google_idx')
+      and indisvalid
+      and pg_get_indexdef(indexrelid) =
+        'CREATE INDEX calendar_appointments_pendente_no_google_idx ON public.calendar_appointments '
+        'USING btree (google_next_attempt_at) '
+        'WHERE (needs_google_push AND ((owner_user_id IS NOT NULL) OR (provider_id IS NOT NULL)))'
+  ) then
+    drop index if exists public.calendar_appointments_pendente_no_google_idx;
+    create index if not exists calendar_appointments_pendente_no_google_idx
+     on public.calendar_appointments(google_next_attempt_at)
+     where needs_google_push and (owner_user_id is not null or provider_id is not null);
+  end if;
+end $$;
 
 -- Uma ocorrência coletiva escolhe o profissional na primeira reserva; cada participante
 -- posterior consulta a mesma ocorrência e herda essa atribuição.

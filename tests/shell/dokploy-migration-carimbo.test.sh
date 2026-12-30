@@ -28,14 +28,17 @@ set -u
 sql=""
 arquivo=""
 anterior=""
+transacao=""
 for arg in "$@"; do
   if [ "$anterior" = "-c" ]; then sql="$arg"; fi
   if [ "$anterior" = "-f" ]; then arquivo="$arg"; fi
+  if [ "$arg" = "--single-transaction" ]; then transacao=":transacao"; fi
   anterior="$arg"
 done
 
 if [ -n "$arquivo" ]; then
-  printf 'apply:%s\n' "${arquivo##*/}" >> "$FAKE_PSQL_LOG"
+  printf 'apply:%s%s\n' "${arquivo##*/}" "$transacao" >> "$FAKE_PSQL_LOG"
+  [ "${arquivo##*/}" != "${FAKE_FAIL_FILE:-}" ] || exit 1
   exit 0
 fi
 
@@ -47,9 +50,16 @@ case "$sql" in
   *"SELECT name FROM supabase_migrations.schema_migrations WHERE version = '20261021000000';"*)
     [ -n "${FAKE_STALE_NAME:-}" ] && printf '%s\n' "$FAKE_STALE_NAME" ;;
   *"SELECT version FROM supabase_migrations.schema_migrations;"*)
-    printf '%s\n' "${FAKE_APPLIED:-}" | tr ' ' '\n' ;;
-  *"UPDATE supabase_migrations.schema_migrations SET version = '20261230054214'"*)
-    printf 'remap:%s\n' "$sql" >> "$FAKE_PSQL_LOG" ;;
+    for versao in ${FAKE_APPLIED:-}; do
+      if [ "$versao" = 20261021000000 ] && grep -q '^libera:' "$FAKE_PSQL_LOG" 2>/dev/null; then
+        continue
+      fi
+      printf '%s\n' "$versao"
+    done ;;
+  *"DELETE FROM supabase_migrations.schema_migrations WHERE version = '20261021000000' AND name = '9021_rls_set_based_inbox';"*)
+    printf 'libera:%s\n' "$sql" >> "$FAKE_PSQL_LOG" ;;
+  *"INSERT INTO supabase_migrations.schema_migrations (version, name) VALUES ('20261230054214', '9850_rls_set_based_inbox')"*)
+    printf 'carimba:9850\n' >> "$FAKE_PSQL_LOG" ;;
 esac
 
 if [ -z "$sql" ]; then cat >/dev/null; fi
@@ -82,16 +92,16 @@ rodar() {
   fi
 }
 
-echo "1. carimbo legado da RLS é movido e as migrations idempotentes não duplicam efeitos"
+echo "1. a 9021 libera o timestamp original; a 9850 roda antes de ser carimbada"
 log="$TMP/producao.log"
 if rodar "$log" "$TMP/producao.out" \
   FAKE_HAS_ORG=t FAKE_COUNT_APPLIED=100 \
   FAKE_STALE_NAME=9021_rls_set_based_inbox \
-  FAKE_APPLIED="20261230054210 20261230054211 20261230054212 20261230054213 20261230054214"; then rc=0; else rc=$?; fi
+  FAKE_APPLIED="20261021000000 20261230054210 20261230054211 20261230054212 20261230054213"; then rc=0; else rc=$?; fi
 check "produção conclui" test "$rc" -eq 0
-check "carimbo 9021 libera a versão upstream e adota o novo nome" grep -q "remap:.*20261230054214.*9850_rls_set_based_inbox.*20261021000000.*9021_rls_set_based_inbox" "$log"
-check "migrations idempotentes já aplicadas não rodam novamente" test "$(grep -c '^apply:' "$log" || true)" -eq 1
-check "a migration 0693 pendente roda" grep -qx "apply:$LEGACY" "$log"
+check "só o carimbo legado específico é removido" grep -q "^libera:.*20261021000000.*9021_rls_set_based_inbox" "$log"
+check "0693 e 9850 rodam em ordem e o carimbo da 9850 vem depois do SQL" \
+  test "$(grep -E '^(apply|carimba):' "$log" || true)" = "$(printf 'apply:%s\napply:%s\ncarimba:9850' "$LEGACY" "$RENAMED")"
 
 echo "2. se 0693 já está carimbada, o runner executa a RLS renumerada"
 log="$TMP/upstream.log"
@@ -100,7 +110,7 @@ if rodar "$log" "$TMP/upstream.out" \
   FAKE_STALE_NAME=0693_motivo_verificacao_manual \
   FAKE_APPLIED="20261021000000 20261230054210 20261230054211 20261230054212 20261230054213"; then rc=0; else rc=$?; fi
 check "deploy conclui" test "$rc" -eq 0
-check "não move o carimbo upstream" ausente_prefixo "remap:" "$log"
+check "não remove o carimbo upstream" ausente_prefixo "libera:" "$log"
 check "a RLS 9850 pendente roda" grep -qx "apply:$RENAMED" "$log"
 check "a 0693 já aplicada não roda de novo" ausente_exato "apply:$LEGACY" "$log"
 
@@ -117,6 +127,25 @@ if rodar "$log" "$TMP/desconhecido.out" \
   FAKE_STALE_NAME=migration_inesperada FAKE_APPLIED=; then rc=0; else rc=$?; fi
 check "carimbo desconhecido falha fechado" test "$rc" -ne 0
 check "carimbo desconhecido não aplica migration" ausente_prefixo "apply:" "$log"
+
+echo "4. falha da 9850 não grava o carimbo e o deploy pode tentar de novo"
+log="$TMP/falha-9850.log"
+if rodar "$log" "$TMP/falha-9850.out" \
+  FAKE_HAS_ORG=t FAKE_COUNT_APPLIED=100 FAKE_STALE_NAME=0693_motivo_verificacao_manual \
+  FAKE_APPLIED="20261021000000 20261230054210 20261230054211 20261230054212 20261230054213" \
+  FAKE_FAIL_FILE="$RENAMED"; then rc=0; else rc=$?; fi
+check "falha interrompe o deploy" test "$rc" -ne 0
+check "a tentativa executou o arquivo efetivo" grep -qx "apply:$RENAMED" "$log"
+check "nenhum recibo foi gravado" ausente_prefixo "carimba:" "$log"
+
+echo "5. só a troca de índice da agenda ganha transação externa"
+INDICE="20261020230856_0716_agendas_de_servicos.sql"
+printf 'select 716;\n' > "$TMP/migrations/$INDICE"
+log="$TMP/indice.log"
+if rodar "$log" "$TMP/indice.out"; then rc=0; else rc=$?; fi
+check "a cadeia conclui" test "$rc" -eq 0
+check "a 0716 roda em uma transação; as demais continuam no modo anterior" \
+  test "$(grep ':transacao$' "$log" || true)" = "apply:$INDICE:transacao"
 
 if [ "$falhas" -eq 0 ]; then
   echo "dokploy-migration-carimbo: $casos casos, todos verdes"

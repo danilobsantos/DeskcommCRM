@@ -35,7 +35,12 @@ import { describe, expect, it } from "vitest";
  * banco de todo clone, sem trazer uma única mensagem a mais.
  */
 
-const COMPOSES = ["docker-compose.prod.yml", "docker-compose.yml", "docker-compose.local.yml"];
+const COMPOSES = [
+  "docker-compose.prod.yml",
+  "docker-compose.yml",
+  "docker-compose.local.yml",
+  "docker-compose.dokploy.yml",
+];
 
 /** A lista de eventos do `WHATSAPP_HOOK_EVENTS` de um compose, em ordem. */
 function eventosDe(arquivo: string): string[] {
@@ -85,7 +90,7 @@ describe("a assinatura de eventos do canal por QR", () => {
 });
 
 /**
- * OS TRÊS COMPOSES CONTAM A MESMA HISTÓRIA — e a divergência fica vermelha.
+ * OS COMPOSES CONTAM A MESMA HISTÓRIA — e a divergência fica vermelha.
  *
  * A reação chega pelo evento PRÓPRIO `message.reaction` (#2797): o WAHA não a
  * entrega dentro de `message.any`, então o evento tem de estar assinado em TODO
@@ -98,7 +103,7 @@ describe("a assinatura de eventos do canal por QR", () => {
  * O `.local.yml` entra aqui também: um clone que só rodasse o compose local
  * teria o mesmo buraco, e descobri-lo de novo custaria o mesmo tanto.
  */
-describe("os três composes assinam os mesmos eventos do canal por QR", () => {
+describe("os composes assinam os mesmos eventos do canal por QR", () => {
   it("todos assinam `message.reaction` (sem ele a reação nunca chega)", () => {
     for (const arquivo of COMPOSES) {
       expect(
@@ -108,7 +113,7 @@ describe("os três composes assinam os mesmos eventos do canal por QR", () => {
     }
   });
 
-  it("a lista de eventos é IDÊNTICA nos três (a divergência fica vermelha)", () => {
+  it("a lista de eventos é idêntica em todos os composes", () => {
     const referencia = eventosDe(COMPOSES[0]!);
     for (const arquivo of COMPOSES) {
       expect(
