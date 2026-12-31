@@ -91,6 +91,7 @@ function sbDeTeste(opcoes: {
   tipos?: Record<string, Record<string, unknown>>;
   contatos?: Record<string, Record<string, unknown>>;
   provedores?: Record<string, Record<string, unknown>>;
+  profissionaisHabilitados?: boolean;
   patches: Record<string, unknown>[];
   inseridos: Record<string, unknown>[];
 }) {
@@ -132,6 +133,9 @@ function sbDeTeste(opcoes: {
           if (tabela === "providers") {
             const provedor = (opcoes.provedores ?? {})[filtros.id as string];
             return { data: provedor ?? null, error: null };
+          }
+          if (tabela === "organizations") {
+            return { data: { settings: { scheduling: { providers_enabled: opcoes.profissionaisHabilitados ?? true } } }, error: null };
           }
           return { data: null, error: null };
         },
@@ -500,6 +504,19 @@ describe("PATCH owner_user_id/provider_id: troca de profissional (9018)", () => 
       alterarAgendamentoHandler(sb, ctxDe(), { id: APPT, revision: 3, owner_user_id: null, provider_id: PROV }),
     ).rejects.toMatchObject({ status: 422, code: "agenda_tipo_desativado" });
 
+    expect(patches).toHaveLength(0);
+  });
+
+  it("não atribui um profissional externo quando a plataforma desliga a funcionalidade", async () => {
+    const patches: Record<string, unknown>[] = [];
+    const inseridos: Record<string, unknown>[] = [];
+    const sb = sbDeTeste({
+      atual: atualDe(), tipos: TIPOS, contatos: CONTATOS, provedores: PROVEDORES,
+      profissionaisHabilitados: false, patches, inseridos,
+    });
+    await expect(
+      alterarAgendamentoHandler(sb, ctxDe(), { id: APPT, revision: 3, owner_user_id: null, provider_id: PROV }),
+    ).rejects.toMatchObject({ status: 422, code: "agenda_profissionais_desativados" });
     expect(patches).toHaveLength(0);
   });
 });

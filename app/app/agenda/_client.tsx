@@ -513,18 +513,7 @@ export function AgendaClient({
    */
   const [ancora, setAncora] = React.useState(() => ancoraLocalDoDia(hojeNaOrganizacao));
 
-  // QUEM VAI "ATENDER" NA MARCAÇÃO. Se uma pessoa foi isolada no filtro
-  // (profissional externo em primeiro, senão qualquer isolada), é ela; senão
-  // resolve pelo dono do tipo via `resolverResponsavelDoPainel` (issue 896:
-  // nunca "Você" para a jornada de outra pessoa, nunca o primeiro da lista).
-  // Esta variável decide tanto a cor/descrição do painel quanto se o POST
-  // manda `provider_id` ou omite o dono (a rota resolve
-  // `tipo.default_owner_user_id`).
-  const responsavelDaMarcacao =
-    pessoas.find((p) => p.id === isolada && p.tipo === "profissional") ??
-    pessoas.find((p) => p.id === tipo?.donoId) ??
-    pessoas.find((p) => p.id === isolada) ??
-    resolverResponsavelDoPainel({ pessoas, donoId: tipo?.donoId ?? null, usuarioId });
+  const profissionalDaGrade = pessoas.find((p) => p.id === donoDaMarcacao && p.tipo === "profissional");
 
   /**
    * O QUADRO, COM TIPO ESCOLHIDO, SÓ DESENHA QUEM ATENDE AQUELE TIPO (#5291).
@@ -694,15 +683,28 @@ export function AgendaClient({
    * primeiro clique. `null` = não sei (linha sem fim, fora da faixa), e aí vale
    * o padrão do serviço, como antes.
    */
+  const compromissoDaRemarcacao = remarcandoId ? agendamentos.find((a) => a.id === remarcandoId) : undefined;
+  const responsavelEscolhido = remarcandoId ? compromissoDaRemarcacao?.responsavelId : donoDaMarcacao;
+  const responsavelDaMarcacao = resolverResponsavelDoPainel({
+    pessoas: remarcandoId && responsavelEscolhido ? pessoas.filter((p) => p.id === responsavelEscolhido) : pessoas,
+    donoId: responsavelEscolhido || tipo?.donoId || null,
+    usuarioId,
+    isoladaId: responsavelEscolhido,
+  });
+  const tipoDoResponsavel = compromissoDaRemarcacao?.responsavelTipo ?? responsavelDaMarcacao.tipo;
+  const responsavelParaConsulta = responsavelEscolhido
+    ? tipoDoResponsavel === "profissional"
+      ? { provider_id: responsavelEscolhido }
+      : { owner_user_id: responsavelEscolhido }
+    : {};
+
   const duracaoDoCompromisso = React.useMemo(() => {
-    if (!remarcandoId) return null;
-    const alvo = agendamentos.find((a) => a.id === remarcandoId);
-    if (!alvo) return null;
+    if (!compromissoDaRemarcacao) return null;
     const minutos = Math.round(
-      (new Date(alvo.termina).getTime() - new Date(alvo.comeca).getTime()) / 60_000,
+      (new Date(compromissoDaRemarcacao.termina).getTime() - new Date(compromissoDaRemarcacao.comeca).getTime()) / 60_000,
     );
     return duracaoEscolhidaValida(minutos) ? minutos : null;
-  }, [remarcandoId, agendamentos]);
+  }, [compromissoDaRemarcacao]);
 
   // Os horários vêm da rota real — a mesma que a IA usa, então tela e agente
   // oferecem exatamente os mesmos horários. Só consulta quando o painel abre.
@@ -712,16 +714,10 @@ export function AgendaClient({
   // nenhum, que é exatamente o que uma jornada gravada em formato inválido
   // produz (a rota responde com 422).
   const { data: disponibilidade, isError: horariosFalharam } = useHorariosLivres(
-    !agendaExterna && marcando && tipo
+    !agendaExterna && marcando && tipo && (!remarcandoId || compromissoDaRemarcacao?.responsavelId)
       ? {
           event_type_id: tipo.id,
-          // O PROFISSIONAL ISOLADO MANDA NA CONSULTA (#4186). Sem isto, isolar a
-          // Ana mostrava os blocos dela e oferecia os horários da jornada do dono
-          // do tipo — e o POST, que também passa a levar o dono, seria recusado
-          // pelo motor por um horário que ele nunca ofereceu.
-          ...(responsavelDaMarcacao.tipo === "profissional"
-            ? { provider_id: responsavelDaMarcacao.id }
-            : { owner_user_id: donoDaMarcacao ?? undefined }),
+          ...responsavelParaConsulta,
           de: janelaDeBusca.de,
           ate: janelaDeBusca.ate,
           // A DURAÇÃO ENTRA NA CONSULTA (#3709): quem decide o que está livre é
@@ -1430,25 +1426,7 @@ export function AgendaClient({
                 // O mês que abre é o da organização, como a grade ao lado.
                 ancora={ancoraLocalDoDia(hojeNaOrganizacao)}
                 agora={new Date()}
-                responsavel={
-                  // O DONO DO TIPO, não o primeiro da lista. A tela dizia "com
-                  // <primeira pessoa>" enquanto oferecia a jornada de outra — e
-                  // marcava na agenda da primeira, que não tinha jornada.
-                  //
-                  // Com um profissional ISOLADO no filtro, é ele — a pergunta da
-                  // tela é a agenda dele (#4186); `isoladaId` entra na frente.
-                  //
-                  // "Você" só quando o dono da agenda É quem está logado. A
-                  // regra está em `lib/agenda/responsavel-do-painel.ts`: com a
-                  // lista da equipe vazia (o 403 do item 1 da issue 896) este
-                  // fallback dizia "Você" para a jornada de OUTRA pessoa.
-                  resolverResponsavelDoPainel({
-                    pessoas,
-                    donoId: tipo.donoId,
-                    usuarioId,
-                    isoladaId: donoDaMarcacao,
-                  })
-                }
+                responsavel={responsavelDaMarcacao}
                 tipo={tipo.nome}
                 tipoId={tipo.id}
                 duracaoMin={duracaoDoCompromisso ?? tipo.duracaoMin}
@@ -1555,7 +1533,7 @@ export function AgendaClient({
                     return remarcar
                       .mutateAsync({
                         id: remarcandoId,
-                        revision: agendamentos.find((a) => a.id === remarcandoId)?.revision,
+                        revision: compromissoDaRemarcacao?.revision,
                         starts_at: instante,
                         // ⚠️ A DURAÇÃO VAI JUNTO (#4450). O PATCH a preservava
                         // e a tela a escondia: dava para remarcar, não para
@@ -1590,11 +1568,7 @@ export function AgendaClient({
                   return marcar
                     .mutateAsync({
                       event_type_id: tipo.id,
-                      // O profissional isolado no filtro (#4186) — `null` = todos,
-                      // e aí o campo fica fora do corpo (o 422 de #3709).
-                      ...(responsavelDaMarcacao.tipo === "profissional"
-                        ? {}
-                        : { owner_user_id: donoDaMarcacao ?? undefined }),
+                      ...responsavelParaConsulta,
                       contact_id: contactId || undefined,
                       conversation_id: conversationId || undefined,
                       starts_at: instante,
@@ -1607,12 +1581,6 @@ export function AgendaClient({
                       // publicada e a rota recusa qualquer duration_minutes ali.
                       duration_minutes: tipo.servico ? undefined : duracaoDoAtendimento,
                       guest_email: convidado,
-                      // Profissional externo isolado na grade: marca NA AGENDA
-                      // DELE. Atendente-usuário: omite dono e a rota resolve o
-                      // default do tipo — mesma regra da oferta de horário.
-                      ...(responsavelDaMarcacao.tipo === "profissional"
-                        ? { provider_id: responsavelDaMarcacao.id }
-                        : {}),
                       // `undefined` (e não `[]`) quando ninguém foi marcado: é o
                       // que mantém o caminho de sempre idêntico, sem depender de
                       // a coluna ter default no banco. Num serviço também não
@@ -1907,8 +1875,8 @@ export function AgendaClient({
         recorte={recorteDaGrade}
         tipos={tiposIniciais.map((t) => ({ id: t.id, nome: t.nome, duracaoMin: t.duracaoMin }))}
         tipo={tipo ? { id: tipo.id, duracaoMin: tipo.duracaoMin } : null}
-        providerId={responsavelDaMarcacao.tipo === "profissional" ? responsavelDaMarcacao.id : undefined}
-        ownerUserId={responsavelDaMarcacao.tipo === "usuario" && responsavelDaMarcacao.id ? responsavelDaMarcacao.id : undefined}
+        providerId={profissionalDaGrade?.id}
+        ownerUserId={profissionalDaGrade ? undefined : donoDaMarcacao ?? undefined}
         // O filtro governa também a disponibilidade que a grade pinta (#4186):
         // com a Ana isolada, os blocos "livres" são os da jornada dela.
         donoId={donoDaMarcacao}

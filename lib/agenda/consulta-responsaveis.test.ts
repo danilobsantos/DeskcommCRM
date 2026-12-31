@@ -19,7 +19,7 @@ function banco(respostas: Record<string, Resposta>) {
         then: (ok: (r: Resposta) => unknown) =>
           Promise.resolve(respostas[tabela] ?? { data: [], error: null }).then(ok),
       };
-      for (const metodo of ["select", "eq", "neq", "lt", "gt", "maybeSingle"]) {
+      for (const metodo of ["select", "eq", "neq", "lt", "gt"]) {
         consulta[metodo] = (...args: unknown[]) => {
           registro.push([metodo, ...args]);
           return consulta;
@@ -96,10 +96,11 @@ describe("coletaOQueOcupa — responsável adicional (#3067)", () => {
   it("profissional externo tem ocupação própria e não consulta adicionais de um usuário nulo", async () => {
     const { cliente, filtros } = banco({
       calendar_appointments: { data: [compromisso("confirmed")], error: null },
-      calendar_connection_calendars: { data: null, error: null },
       calendar_appointment_responsibles: { data: null, error: { message: "user_id inválido" } },
     });
-    const r = await coletaOQueOcupa(cliente, ORG, { ...janela, donoId: null, providerId: PESSOA });
+    const r = await coletaOQueOcupa(cliente, ORG, {
+      ...janela, donoId: null, providerId: PESSOA, googleDoProfissional: false,
+    });
     expect(r).toMatchObject({
       ok: true,
       ocupados: [

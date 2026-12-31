@@ -454,6 +454,7 @@ export default async function AgendaPage() {
           revision: a.revision,
           titulo: a.title ?? "Agendamento",
           responsavelId: a.owner_user_id ?? a.provider_id ?? "",
+          ...(a.provider_id ? { responsavelTipo: "profissional" as const } : {}),
           convidadosDaEquipe: a.team_guest_user_ids,
           responsaveis: (a.calendar_appointment_responsibles ?? []).map((r) => r.user_id),
           tipoId: a.event_type_id,

@@ -75,7 +75,7 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import { nomeDoContato, type ContatoNomeavel } from "@/lib/contacts/rotulo-do-contato";
 
 import { diaLocalISO, instanteDe } from "./fuso";
-import { googleDeProfissionaisHabilitado } from "./providers";
+import { googleDeProfissionaisHabilitado, lerSettingsDaAgenda, providersHabilitados } from "./providers";
 import { horariosLivres, type ExcecaoDeData, type Slot } from "./horarios-livres";
 import { duracaoEscolhidaValida } from "./duracao-escolhida";
 import { lerJornadaDoBanco, RECUSA_PARA_O_CLIENTE } from "./jornada";
@@ -95,6 +95,7 @@ export const MAXIMO_DE_DIAS = 62;
 export type CodigoDeRecusaDaConsulta =
   | "tipo_desconhecido"
   | "tipo_desativado"
+  | "profissionais_desativados"
   | "tipo_de_sistema_externo"
   | "sem_responsavel"
   | "jornada_mal_configurada"
@@ -319,6 +320,27 @@ export async function horariosLivresDaOrg(
     ? null
     : (params.ownerUserId ?? tipo.default_owner_user_id);
   const donoProviderId = params.ownerProviderId ?? null;
+  let googleDoProfissional: boolean | undefined;
+  if (donoProviderId) {
+    const { data: org, error } = await lerSettingsDaAgenda(supabase, organizationId);
+    if (error) {
+      return {
+        ok: false,
+        codigo: "erro_interno",
+        motivoParaOperador: error.message,
+        motivoParaCliente: `Não consegui consultar a agenda agora. ${NAO_OFERECA}`,
+      };
+    }
+    if (!providersHabilitados(org?.settings)) {
+      return {
+        ok: false,
+        codigo: "profissionais_desativados",
+        motivoParaOperador: "A agenda de profissionais externos está desativada nesta organização.",
+        motivoParaCliente: "A equipe não está oferecendo horários com profissionais externos agora. Consulte os horários da equipe.",
+      };
+    }
+    googleDoProfissional = googleDeProfissionaisHabilitado(org?.settings);
+  }
   if (tipo.service_enabled) {
     try {
       // ⚠️ `params.duracaoMin` NÃO entra aqui de propósito: num serviço o
@@ -492,6 +514,7 @@ export async function horariosLivresDaOrg(
     coletaOQueOcupa(supabase, organizationId, {
       donoId: donoUserId,
       providerId: donoProviderId,
+      googleDoProfissional,
       de: new Date(params.de.getTime() - Number(tipo.buffer_before_minutes ?? 0) * MINUTO),
       ate: fimDaLeitura,
       // Remarcar: o compromisso de saída não é ocupação do destino (#1084). A
@@ -622,6 +645,8 @@ export interface ParametrosDaOcupacao {
    * (constraint do banco).
    */
   providerId?: string | null;
+  /** Reaproveita a leitura das flags da consulta de horários, quando disponível. */
+  googleDoProfissional?: boolean;
   de: Date;
   ate: Date;
   /**
@@ -662,34 +687,17 @@ async function ocupacaoGoogleDoProfissional(
   providerId: string,
   de: Date,
   ate: Date,
+  habilitado?: boolean,
 ): Promise<{ data: unknown[] | null; error: { message: string } | null }> {
-  // 1. O vínculo — índice único parcial `(organization_id, provider_id)`, então
-  // é uma leitura barata. Sem vínculo não há Google: volta vazio, sem erro,
-  // que é o comportamento que todo chamador já conhece.
-  const { data: vinculo, error: erroVinc } = await supabase
-    .from("calendar_connection_calendars")
-    .select("connection_id")
-    .eq("organization_id", organizationId)
-    .eq("provider_id", providerId)
-    .maybeSingle();
-  if (erroVinc) return { data: null, error: { message: erroVinc.message } };
-  if (!vinculo) return { data: [], error: null };
+  if (habilitado === undefined) {
+    const { data: org, error } = await lerSettingsDaAgenda(supabase, organizationId);
+    if (error) return { data: null, error: { message: error.message } };
+    habilitado = googleDeProfissionaisHabilitado(org?.settings);
+  }
+  if (!habilitado) return { data: [], error: null };
 
-  // 2. A sub-flag por tenant — desligada, a leitura pausa mesmo com vínculo
-  // gravado (desligar pausa, não apaga). Erro de leitura aqui também recusa em
-  // vez de oferecer horário sem o Google: na dúvida, OCUPA (`ocupados.ts`).
-  const { data: org, error: erroOrg } = await supabase
-    .from("organizations")
-    .select("settings")
-    .eq("id", organizationId)
-    .maybeSingle();
-  if (erroOrg) return { data: null, error: { message: erroOrg.message } };
-  const settings = (org as { settings?: unknown } | null)?.settings;
-  if (!googleDeProfissionaisHabilitado(settings)) return { data: [], error: null };
-
-  // 3. A ocupação, pela função — mesma forma da do dono (0260), com o dono
-  // trocado pelo vínculo. Nome via string (não entra em `database.types.ts`):
-  // `googleRpc` aceita qualquer nome e valida a resposta no uso.
+  // A função resolve o vínculo e só devolve ocupação da organização. Ler o
+  // vínculo antes esconderia bloqueios de quem não é dono da conexão central.
   try {
     const dados = await googleRpc(supabase, "fn_agenda_ocupacao_google_do_profissional", {
       p_org: organizationId,
@@ -763,6 +771,7 @@ export async function coletaOQueOcupa(
           params.providerId,
           params.de,
           params.ate,
+          params.googleDoProfissional,
         )
       : supabase.rpc("fn_agenda_ocupacao_google_do_dono", {
           p_org: organizationId,
@@ -834,6 +843,8 @@ export interface AgendamentoListado {
   fuso: string;
   situacao: string;
   donoId: string | null;
+  /** Ausente identifica um responsável usuário (ou compromisso sem responsável). */
+  donoTipo?: "profissional";
   contatoId: string | null;
   contatoNome: string | null;
   /**
@@ -1383,6 +1394,7 @@ export async function listaAgendamentos(
         fuso: String(l.time_zone),
         situacao: String(l.status),
         donoId: l.owner_user_id ? String(l.owner_user_id) : l.provider_id ? String(l.provider_id) : null,
+        ...(l.provider_id ? { donoTipo: "profissional" as const } : {}),
         contatoId: l.contact_id ? String(l.contact_id) : null,
         // O ID sozinho não serve a nenhum dos dois consumidores: a grade precisa do
         // nome para dizer "com quem", e o AGENTE recebia um uuid cru onde devia
@@ -1720,6 +1732,9 @@ export async function listaProfissionais(
   organizationId: string,
   opts?: { apenasAtivos?: boolean },
 ): Promise<ProfissionalListado[]> {
+  const { data: org, error: erroOrg } = await lerSettingsDaAgenda(supabase, organizationId);
+  if (erroOrg || !providersHabilitados(org?.settings)) return [];
+
   let q = supabase
     .from("providers")
     .select("id, name, specialties, active")

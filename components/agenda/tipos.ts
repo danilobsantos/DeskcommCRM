@@ -63,6 +63,7 @@ export type Agendamento = {
   quemSeraAtendido?: string;
   /** Quem atende — é dele a cor do bloco. */
   responsavelId: string;
+  responsavelTipo?: "profissional";
   /** Pessoas da equipe convidadas: o compromisso também é da agenda delas (#4006). */
   convidadosDaEquipe?: string[];
   /** Responsáveis adicionais (#3067): conduzem junto e ocupam a agenda. */

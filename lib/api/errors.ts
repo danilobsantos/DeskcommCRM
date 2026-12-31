@@ -64,6 +64,7 @@ export const ApiErrorCodes = {
   agenda_horario_indisponivel: "agenda_horario_indisponivel",
   agenda_fora_da_jornada: "agenda_fora_da_jornada",
   agenda_tipo_desativado: "agenda_tipo_desativado",
+  agenda_profissionais_desativados: "agenda_profissionais_desativados",
   agenda_responsaveis_teto: "agenda_responsaveis_teto", // 422: excedeu o teto de responsáveis adicionais
   agenda_responsaveis_invalidos: "agenda_responsaveis_invalidos", // 422: responsável adicional inválido
   agenda_tipo_invalido: "agenda_tipo_invalido", // 422: tipo de compromisso fora da organização

@@ -50,6 +50,7 @@ import {
   setorDoAtorNaRegra,
 } from "@/lib/agenda/colegas-na-agenda";
 import { colide } from "@/lib/agenda/horarios-livres";
+import { lerSettingsDaAgenda, providersHabilitados } from "@/lib/agenda/providers";
 import {
   atividadeDaTransicao,
   autorParaTimeline,
@@ -88,6 +89,20 @@ import { logger } from "@/lib/logger";
 import type { SupabaseClient } from "@supabase/supabase-js";
 
 type SB = SupabaseClient;
+
+async function exigirProfissionaisHabilitados(supabase: SB, ctx: HandlerCtx) {
+  const { data, error } = await lerSettingsDaAgenda(supabase, ctx.organization_id);
+  if (error) throw new ApiError(500, "internal_error", undefined, ctx.requestId, error.message);
+  if (!providersHabilitados(data?.settings)) {
+    throw new ApiError(
+      422,
+      "agenda_profissionais_desativados",
+      undefined,
+      ctx.requestId,
+      "A agenda de profissionais externos está desativada nesta organização.",
+    );
+  }
+}
 
 /**
  * OS CONVIDADOS DA EQUIPE, CONFERIDOS ANTES DE GRAVAR (#4006).
@@ -196,6 +211,7 @@ async function responsaveisConferidos(
 const CODIGO_DA_RECUSA = {
   tipo_desconhecido: { status: 404, code: "not_found" },
   tipo_desativado: { status: 422, code: "agenda_tipo_desativado" },
+  profissionais_desativados: { status: 422, code: "agenda_profissionais_desativados" },
   tipo_de_sistema_externo: { status: 422, code: "agenda_tipo_de_sistema_externo" },
   amigo_context_required: { status: 422, code: "agenda_amigo_context_required" },
   feegow_context_required: { status: 422, code: "agenda_feegow_context_required" },
@@ -627,6 +643,8 @@ async function executarCriacaoDeAgendamento(
   }
   const donoUserId = input.provider_id ? null : input.owner_user_id ?? tipo.default_owner_user_id;
   const donoProviderId = input.provider_id ?? null;
+
+  if (donoProviderId) await exigirProfissionaisHabilitados(supabase, ctx);
 
   if (tipo.service_enabled) {
     // ⚠️ NUM SERVIÇO A DURAÇÃO NÃO É DA MARCAÇÃO. Ela vem da agenda publicada
@@ -1177,6 +1195,7 @@ async function executarAlteracaoDeAgendamento(
       throw new ApiError(422, "agenda_sem_responsavel", undefined, ctx.requestId, "Todo compromisso precisa de um responsável.");
     }
     if (profissionalNovo && profissionalNovo !== profissionalAnterior) {
+      await exigirProfissionaisHabilitados(supabase, ctx);
       const { data: prof, error: erroProf } = await supabase
         .from("providers")
         .select("id, active")

@@ -123,9 +123,9 @@ vi.mock("@/hooks/agenda/useHorariosLivres", () => ({
 vi.mock("@/hooks/agenda/useHorariosLivresPorPessoa", () => ({
   // Cada profissional tem UM horário livre no dia: 16:00. É o bastante para
   // medir de quem é a linha clicada — o motor de verdade tem suíte própria.
-  useHorariosLivresPorPessoa: (tipoId: string | null, ids: string[]) =>
+  useHorariosLivresPorPessoa: (tipoId: string | null, pessoas: Pessoa[]) =>
     Object.fromEntries(
-      ids.map((id) => [
+      pessoas.map(({ id }) => [
         id,
         {
           slots: tipoId
@@ -241,12 +241,14 @@ const AGENDAMENTOS: Agendamento[] = [
 
 function montar({
   pessoas = [ANA, BRUNO],
+  profissionais = [],
   agendamentos = AGENDAMENTOS,
   podeMarcar = true,
   tipos = TIPOS,
   agendaExterna = null,
 }: {
   pessoas?: Pessoa[];
+  profissionais?: Array<{ id: string; nome: string }>;
   agendamentos?: Agendamento[];
   podeMarcar?: boolean;
   tipos?: TipoDaTela[];
@@ -257,7 +259,7 @@ function montar({
   const cliente = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
-  return render(arvore(cliente, agendamentos, podeMarcar, tipos, agendaExterna));
+  return render(arvore(cliente, agendamentos, podeMarcar, tipos, agendaExterna, profissionais));
 }
 
 function arvore(
@@ -266,6 +268,7 @@ function arvore(
   podeMarcar: boolean,
   tipos: TipoDaTela[] = TIPOS,
   agendaExterna: AgendaExterna | null = null,
+  profissionais: Array<{ id: string; nome: string }> = [],
 ) {
   return (
     <QueryClientProvider client={cliente}>
@@ -278,7 +281,7 @@ function arvore(
         faltaNoGoogle={[]}
         tiposIniciais={tipos}
         agendamentosIniciais={agendamentos}
-        profissionaisIniciais={[]}
+        profissionaisIniciais={profissionais}
         podeMarcar={podeMarcar}
         agendaExterna={agendaExterna}
       />
@@ -393,6 +396,37 @@ describe("Quadro por profissional — só com dois ou mais profissionais", () =>
 });
 
 describe("Quadro por profissional — a linha clicada manda na marcação", () => {
+  it("uma linha de profissional externo consulta e marca com provider_id", async () => {
+    const corpos: Array<Record<string, unknown>> = [];
+    estado.marcar = (corpo) => corpos.push(corpo);
+    montar({ profissionais: [{ id: "externo", nome: "Dra. Externa" }] });
+    await abrirQuadro();
+    estado.consultas = [];
+    await userEvent.click(screen.getByTestId("celula-externo-16:00"));
+    expect(screen.getByTestId("painel-responsavel")).toHaveTextContent("Dra. Externa");
+    expect(estado.consultas).toContainEqual(expect.objectContaining({ provider_id: "externo" }));
+    await userEvent.click(screen.getByTestId("painel-confirmar"));
+    expect(corpos[0]).toMatchObject({ provider_id: "externo" });
+    expect(corpos[0]).not.toHaveProperty("owner_user_id");
+  });
+
+  it("ao remarcar pelo histórico consulta o profissional original, não o dono do tipo", async () => {
+    const inicio = new Date(Date.now() + 86_400_000);
+    montar({
+      profissionais: [{ id: "externo", nome: "Dra. Externa" }],
+      agendamentos: [{
+        id: "ext", titulo: "Consulta externa", responsavelId: "externo", responsavelTipo: "profissional",
+        tipoId: "tipo-1", comeca: inicio.toISOString(),
+        termina: new Date(inicio.getTime() + 1_800_000).toISOString(),
+        origem: "ui", situacao: "confirmed",
+      }],
+    });
+    estado.consultas = [];
+    await userEvent.click(screen.getByRole("button", { name: "Remarcar" }));
+    expect(screen.getByTestId("painel-responsavel")).toHaveTextContent("Dra. Externa");
+    expect(estado.consultas).toContainEqual(expect.objectContaining({ provider_id: "externo" }));
+  });
+
   it("com 'Todos', clicar no livre da Ana abre o painel da Ana e grava na agenda dela", async () => {
     const corpos: Array<Record<string, unknown>> = [];
     estado.marcar = (corpo) => corpos.push(corpo);

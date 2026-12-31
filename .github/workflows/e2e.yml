@@ -986,6 +986,7 @@ jobs:
         agente-marca-consulta.spec.ts
         agenda-marcar-pela-tela.spec.ts
         agenda-profissionais-externos.spec.ts
+        profissionais-externos-ativacao.spec.ts
         agenda-remarcar-e-cancelar.spec.ts
         agenda-editar-compromisso.spec.ts
         agenda-tipos-de-agendamento.spec.ts

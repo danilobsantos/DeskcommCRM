@@ -197,7 +197,7 @@ export function AgendaInterativa({
   );
   const livresDoQuadro = useHorariosLivresPorPessoa(
     consultaLocal && ehQuadro && tipo ? tipo.id : null,
-    consultaLocal && ehQuadro ? linhasDoQuadro.map((p) => p.id) : [],
+    consultaLocal && ehQuadro ? linhasDoQuadro : [],
     recorte,
   );
   const { data: disponibilidade, isError: horariosFalharam } = useHorariosLivres(

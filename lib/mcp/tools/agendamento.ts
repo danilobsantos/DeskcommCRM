@@ -778,6 +778,8 @@ const ENSINO_POR_CODIGO: Record<string, string> = {
     "esse horário está fora do expediente do atendente. Chame `crm_find_free_slots` e ofereça um dos que ele devolver — não insista no horário pedido.",
   agenda_tipo_desativado:
     "esse tipo de atendimento não está sendo agendado agora. Pergunte que outro atendimento serve, ou avise que alguém da equipe confirma.",
+  agenda_profissionais_desativados:
+    "a equipe não está oferecendo horários com profissionais externos agora. Consulte os horários da equipe.",
   agenda_sem_responsavel:
     "esse atendimento ainda não tem responsável definido. Não invente horários: avise que alguém da equipe confirma.",
   agenda_disponibilidade_invalida:

@@ -16,6 +16,7 @@ interface AgendamentoListado {
   fuso: string;
   situacao: string;
   donoId: string | null;
+  donoTipo?: "profissional";
   contatoId: string | null;
   contatoNome: string | null;
   origem?: "ui" | "google_sync";
@@ -61,6 +62,7 @@ export function useAgendamentos(recorte: RecorteDaGrade | null) {
               revision: a.revision,
               titulo: a.titulo,
               responsavelId: a.donoId ?? "",
+              responsavelTipo: a.donoTipo,
               convidadosDaEquipe: a.convidadosDaEquipe,
               responsaveis: a.responsaveis ?? [],
               tipoId: a.tipo?.id ?? null,
