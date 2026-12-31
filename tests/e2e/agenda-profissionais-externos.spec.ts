@@ -6,7 +6,7 @@ import * as path from "node:path";
 import { createClient } from "@supabase/supabase-js";
 
 import { credenciaisSupabaseDeTeste } from "../../scripts/lib/env-de-teste";
-import { test, expect, esperarARevelacao } from "./helpers/test";
+import { test, expect, esperarARevelacao, esperarARevelacaoNasCargas } from "./helpers/test";
 import { lerCreds } from "./helpers/login-admin";
 import { irParaOMesDoPainel, mesDaChave } from "./helpers/agenda-mes-com-vaga";
 
@@ -396,6 +396,7 @@ test("profissional externo: vínculo Google mostra selo e bloqueia os horários"
     const atendente = creds.users.agent;
     if (!atendente) throw new Error(".e2e-creds.json sem o usuário `agent`");
     const contexto = await browser.newContext({ baseURL: new URL(page.url()).origin, locale: "pt-BR" });
+    contexto.on("page", esperarARevelacaoNasCargas);
     try {
       const paginaAtendente = await contexto.newPage();
       await paginaAtendente.goto("/login");

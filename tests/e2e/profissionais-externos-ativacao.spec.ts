@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { createClient } from "@supabase/supabase-js";
 
 import { credenciaisSupabaseDeTeste } from "../../scripts/lib/env-de-teste";
-import { expect, test, type Page } from "./helpers/test";
+import { esperarARevelacaoNasCargas, expect, test, type Page } from "./helpers/test";
 
 const creds = credenciaisSupabaseDeTeste();
 const db = createClient(creds.url, creds.serviceRole, { auth: { persistSession: false } });
@@ -85,6 +85,7 @@ test("a plataforma decide por tenant e preserva a escolha do Google", async ({ p
   await expect(principal).toHaveAttribute("aria-checked", "false");
   await expect(google).toBeDisabled();
   const contexto = await browser.newContext({ baseURL: new URL(page.url()).origin, locale: "pt-BR" });
+  contexto.on("page", esperarARevelacaoNasCargas);
   try {
     const tenant = await contexto.newPage();
     await entrar(tenant, emailTenant);
