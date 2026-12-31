@@ -29,7 +29,7 @@ async function insert(table: string, value: Record<string, unknown>) {
   return data.id as string;
 }
 
-async function fixture() {
+async function fixture(settings?: Record<string, unknown>) {
   const email = `edicao-${randomUUID()}@invariant.test`;
   const { data, error } = await db.auth.admin.createUser({ email, password, email_confirm: true });
   if (error || !data.user) throw error;
@@ -40,6 +40,7 @@ async function fixture() {
     display_name: "Agenda edicao",
     legal_name: "Agenda edicao",
     onboarded_at: new Date().toISOString(),
+    settings,
   });
   orgs.push(org);
   await insert("user_organizations", {
@@ -112,8 +113,7 @@ function amanha14hSP(): Date {
   return new Date(alvo.getTime() + offset);
 }
 
-async function agendamento(f: Fixture, contactId: string, title: string) {
-  const inicio = amanha14hSP();
+async function agendamento(f: Fixture, contactId: string, title: string, inicio = amanha14hSP()) {
   return insert("calendar_appointments", {
     organization_id: f.org,
     contact_id: contactId,
@@ -230,7 +230,7 @@ test("trocar o paciente pede confirmação antes de gravar", async ({ page }) =>
 });
 
 test("trocar o profissional grava o par SEM confirmação e mantém o horário", async ({ page }) => {
-  const f = await fixture();
+  const f = await fixture({ scheduling: { providers_enabled: true } });
   const paciente = await contato(f, "Paciente Profissional");
   const prov = await insert("providers", {
     organization_id: f.org,
@@ -241,7 +241,8 @@ test("trocar o profissional grava o par SEM confirmação e mantém o horário",
       windows: [0, 1, 2, 3, 4, 5, 6].map((dow) => ({ dow, start: "00:00", end: "23:59" })),
     },
   });
-  const id = await agendamento(f, paciente, "Consulta de edicao");
+  const inicio = amanha14hSP();
+  const id = await agendamento(f, paciente, "Consulta de edicao", inicio);
   await entrar(page, f.email);
   await abrirEdicao(page, id, "Consulta de edicao");
 
@@ -260,10 +261,11 @@ test("trocar o profissional grava o par SEM confirmação e mantém o horário",
 
   const { data, error } = await db
     .from("calendar_appointments")
-    .select("owner_user_id, provider_id")
+    .select("owner_user_id, provider_id, starts_at")
     .eq("id", id)
     .single();
   if (error) throw error;
   expect(data.provider_id).toBe(prov);
   expect(data.owner_user_id).toBeNull();
+  expect(new Date(data.starts_at).getTime()).toBe(inicio.getTime());
 });

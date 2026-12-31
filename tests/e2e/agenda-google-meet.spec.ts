@@ -209,7 +209,7 @@ async function detail(page: Page, id: string) {
   // O painel abre em "Carregando…" e só depois traz o título. No primeiro caso da parte, os 5 s
   // padrão não bastaram para essa primeira leitura.
   await expect(
-    page.getByRole("dialog").getByRole("heading", { name: "Consulta Meet", exact: true }),
+    page.getByRole("dialog").getByRole("heading", { name: "Maria Meet", exact: true }),
   ).toBeVisible({ timeout: 20_000 });
   await expect(meet(page)).toBeVisible();
 }

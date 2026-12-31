@@ -19,7 +19,7 @@ function banco(respostas: Record<string, Resposta>) {
         then: (ok: (r: Resposta) => unknown) =>
           Promise.resolve(respostas[tabela] ?? { data: [], error: null }).then(ok),
       };
-      for (const metodo of ["select", "eq", "neq", "lt", "gt"]) {
+      for (const metodo of ["select", "eq", "neq", "lt", "gt", "maybeSingle"]) {
         consulta[metodo] = (...args: unknown[]) => {
           registro.push([metodo, ...args]);
           return consulta;
@@ -91,5 +91,22 @@ describe("coletaOQueOcupa — responsável adicional (#3067)", () => {
       calendar_appointment_responsibles: { data: null, error: { message: "falhou a leitura" } },
     });
     expect(await coletaOQueOcupa(cliente, ORG, janela)).toEqual({ ok: false, erro: "falhou a leitura" });
+  });
+
+  it("profissional externo tem ocupação própria e não consulta adicionais de um usuário nulo", async () => {
+    const { cliente, filtros } = banco({
+      calendar_appointments: { data: [compromisso("confirmed")], error: null },
+      calendar_connection_calendars: { data: null, error: null },
+      calendar_appointment_responsibles: { data: null, error: { message: "user_id inválido" } },
+    });
+    const r = await coletaOQueOcupa(cliente, ORG, { ...janela, donoId: null, providerId: PESSOA });
+    expect(r).toMatchObject({
+      ok: true,
+      ocupados: [
+        { inicio: new Date("2026-10-07T13:00:00.000Z"), fim: new Date("2026-10-07T14:00:00.000Z") },
+      ],
+    });
+    expect(filtros.calendar_appointment_responsibles).toBeUndefined();
+    expect(filtros.calendar_appointments).toContainEqual(["eq", "provider_id", PESSOA]);
   });
 });

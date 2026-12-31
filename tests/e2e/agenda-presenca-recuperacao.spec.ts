@@ -366,7 +366,7 @@ test("Inbox marca cliente/conversa; detalhe antigo confirma presença com evidê
     .eq("id", created.id)
     .single();
   expect(bound.data).toMatchObject({ contact_id: p.contact, conversation_id: p.conversation });
-  await detail(page, created.id, "Consulta de presença");
+  await detail(page, created.id, "Cliente Presença");
   await expect(page.getByRole("button", { name: "Faltou", exact: true })).toBeDisabled();
   const past = await appointment(f, p, "Consulta da semana anterior", 24 * 8);
   await runCron(page, "followup-flow-worker");

@@ -706,7 +706,8 @@ async function ocupacaoGoogleDoProfissional(
   }
 }
 
-export async function coletaOQueOcupa(  supabase: SupabaseClient,
+export async function coletaOQueOcupa(
+  supabase: SupabaseClient,
   organizationId: string,
   params: ParametrosDaOcupacao,
 ): Promise<({ ok: true } & OQueOcupa) | { ok: false; erro: string }> {
@@ -719,17 +720,20 @@ export async function coletaOQueOcupa(  supabase: SupabaseClient,
     .gt("ends_at", params.de.toISOString());
   if (params.ignorarAgendamentoId) agendamentos = agendamentos.neq("id", params.ignorarAgendamentoId);
 
-  // #3067: quem é responsável ADICIONAL também está ocupado. Consulta à parte, pela
-  // tabela de ligação com o compromisso embutido — a mesma janela e o mesmo
-  // compromisso ignorado da consulta do dono.
-  let comoAdicional = supabase
-    .from("calendar_appointment_responsibles")
-    .select("calendar_appointments!inner(starts_at, ends_at, status)")
-    .eq("organization_id", organizationId)
-    .eq("user_id", params.donoId)
-    .lt("calendar_appointments.starts_at", params.ate.toISOString())
-    .gt("calendar_appointments.ends_at", params.de.toISOString());
-  if (params.ignorarAgendamentoId) comoAdicional = comoAdicional.neq("appointment_id", params.ignorarAgendamentoId);
+  // #3067: só usuários podem ser responsáveis adicionais. Externos ocupam pelo provider_id.
+  let comoAdicional =
+    !params.providerId && params.donoId
+      ? supabase
+          .from("calendar_appointment_responsibles")
+          .select("calendar_appointments!inner(starts_at, ends_at, status)")
+          .eq("organization_id", organizationId)
+          .eq("user_id", params.donoId)
+          .lt("calendar_appointments.starts_at", params.ate.toISOString())
+          .gt("calendar_appointments.ends_at", params.de.toISOString())
+      : null;
+  if (comoAdicional && params.ignorarAgendamentoId) {
+    comoAdicional = comoAdicional.neq("appointment_id", params.ignorarAgendamentoId);
+  }
 
   const [
     { data: agendaRaw, error: erroAg },
@@ -737,7 +741,7 @@ export async function coletaOQueOcupa(  supabase: SupabaseClient,
     { data: externosRaw, error: erroExt },
   ] = await Promise.all([
     agendamentos,
-    comoAdicional,
+    comoAdicional ?? { data: [], error: null },
     // `calendar_external_events` NÃO tem `user_id`: o dono vem por
     // `connection_id → calendar_connections.user_id`, e a situação da conexão
     // decide se o horário sai com aviso de defasagem.
@@ -768,7 +772,7 @@ export async function coletaOQueOcupa(  supabase: SupabaseClient,
         }),
   ]);
 
-  // Falha em qualquer uma das três leituras recusa: sem saber o que ocupa, nada é livre.
+  // Falha em qualquer leitura aplicável recusa: sem saber o que ocupa, nada é livre.
   const erro = erroAg ?? erroAdicional ?? erroExt;
   if (erro) return { ok: false, erro: erro.message };
 

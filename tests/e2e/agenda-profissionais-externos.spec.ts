@@ -287,6 +287,7 @@ test("profissional externo: excluir barra com futura e passa sem ela", async ({ 
   const slots = await page.request.get(
     `/api/v1/agenda/horarios-livres?event_type_id=${tipoId}&provider_id=${providerId}&de=${dia}T00:00:00-03:00&ate=${dia}T23:59:59-03:00`,
   );
+  expect(slots.ok(), await slots.text()).toBe(true);
   const corpoSlots = (await slots.json()) as { data?: { slots?: Array<{ inicio: string }> } };
   const primeiro = corpoSlots.data?.slots?.[0]?.inicio;
   if (!primeiro) throw new Error(`sem slot livre em ${dia} para semear a futura`);

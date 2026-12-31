@@ -689,7 +689,7 @@ export function TiposDeAgendamentoClient({
                   value={rascunho.name}
                   onChange={(e) => setRascunho((r) => ({ ...r, name: e.target.value }))}
                   placeholder={t("Retorno")}
-                  className="mt-1 h-9 w-full rounded-md border border-border bg-surface-elevated px-3 py-1.5 text-sm text-text outline-hidden transition-colors duration-fast hover:border-border-strong focus:border-border-strong"
+                  className="mt-1 h-9 w-full rounded-md border border-border-control bg-surface-elevated px-3 py-1.5 text-sm text-text"
                 />
               </label>
               <label className="flex flex-col gap-1 text-xs font-medium text-text-muted">
@@ -698,7 +698,7 @@ export function TiposDeAgendamentoClient({
                   data-testid="novo-tipo-categoria"
                   value={rascunho.category}
                   onChange={(e) => setRascunho((r) => ({ ...r, category: e.target.value }))}
-                  className="mt-1 h-9 w-full rounded-md border border-border bg-surface-elevated px-3 py-1.5 text-sm text-text outline-hidden transition-colors duration-fast hover:border-border-strong focus:border-border-strong"
+                  className="mt-1 h-9 w-full rounded-md border border-border-control bg-surface-elevated px-3 py-1.5 text-sm text-text"
                 >
                   {CATEGORIAS.map((c) => (
                     <option key={c.valor} value={c.valor}>
@@ -718,7 +718,7 @@ export function TiposDeAgendamentoClient({
                   onChange={(e) =>
                     setRascunho((r) => ({ ...r, duration_minutes: Number(e.target.value) }))
                   }
-                  className="mt-1 h-9 w-full rounded-md border border-border bg-surface-elevated px-3 py-1.5 text-sm text-text outline-hidden transition-colors duration-fast hover:border-border-strong focus:border-border-strong"
+                  className="mt-1 h-9 w-full rounded-md border border-border-control bg-surface-elevated px-3 py-1.5 text-sm text-text"
                 />
               </label>
               <CampoDeIntervalo testId="novo-tipo-intervalo" />
@@ -728,7 +728,7 @@ export function TiposDeAgendamentoClient({
                   data-testid="novo-tipo-local"
                   value={rascunho.location_kind}
                   onChange={(e) => setRascunho((r) => ({ ...r, location_kind: e.target.value }))}
-                  className="mt-1 h-9 w-full rounded-md border border-border bg-surface-elevated px-3 py-1.5 text-sm text-text outline-hidden transition-colors duration-fast hover:border-border-strong focus:border-border-strong"
+                  className="mt-1 h-9 w-full rounded-md border border-border-control bg-surface-elevated px-3 py-1.5 text-sm text-text"
                 >
                   {LOCAIS.map((l) => (
                     <option key={l.valor} value={l.valor}>
@@ -749,7 +749,7 @@ export function TiposDeAgendamentoClient({
                   onChange={(e) =>
                     setRascunho((r) => ({ ...r, default_owner_user_id: e.target.value }))
                   }
-                  className="mt-1 h-9 w-full rounded-md border border-border bg-surface-elevated px-3 py-1.5 text-sm text-text outline-hidden transition-colors duration-fast hover:border-border-strong focus:border-border-strong"
+                  className="mt-1 h-9 w-full rounded-md border border-border-control bg-surface-elevated px-3 py-1.5 text-sm text-text"
                 >
                   <option value="">{t("Definir depois")}</option>
                   {pessoas.map((p) => (

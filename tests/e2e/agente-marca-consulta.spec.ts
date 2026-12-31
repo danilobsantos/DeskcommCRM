@@ -335,14 +335,16 @@ test.describe("o agente marca consulta", () => {
         event_type_slug: creds.agenda.tipo_slug,
         dia: diaTomado,
         provider_id: providerId,
-      })) as { horarios: unknown[] };
+      })) as { horarios: unknown[]; motivo?: string };
+      expect(tomado.motivo, "a consulta do dia tomado deve concluir sem erro").toBeUndefined();
       expect(tomado.horarios, "o dia tomado no Google veio com horário para o dentista").toEqual([]);
 
       const livre = (await agenteChama(token.bearer, "crm_find_free_slots", {
         event_type_slug: creds.agenda.tipo_slug,
         dia: diaLivre,
         provider_id: providerId,
-      })) as { horarios: { inicio: string }[] };
+      })) as { horarios: { inicio: string }[]; motivo?: string };
+      expect(livre.motivo, "a consulta do dia livre deve concluir sem erro").toBeUndefined();
       expect(livre.horarios.length, `nenhum horário no dia livre (${diaLivre})`).toBeGreaterThan(0);
 
       const marcado = (await agenteChama(token.bearer, "crm_book_appointment", {
