@@ -6,7 +6,8 @@ import { metadataInicialDoCanal } from "@/lib/ai/elegibilidade/pre-go-live";
 const RAIZ = process.cwd();
 
 const CAMINHOS_DE_CRIACAO = [
-  "app/api/v1/channels/official/route.ts",
+  // As duas portas do canal oficial (token colado e Embedded Signup) gravam por aqui.
+  "lib/channels/meta/gravar-canal-oficial.ts",
   "lib/channels/connect.ts",
 ] as const;
 
@@ -14,7 +15,7 @@ describe("todo canal criado pela interface nasce em pré-go-live", () => {
   it.each(CAMINHOS_DE_CRIACAO)("%s usa a configuração inicial compartilhada", (arquivo) => {
     const fonte = readFileSync(resolve(RAIZ, arquivo), "utf8");
     expect(fonte).toMatch(/import \{ metadataInicialDoCanal \}/);
-    expect(fonte).toMatch(/metadata:\s*metadataInicialDoCanal\(\)/);
+    expect(fonte).toMatch(/metadata:\s*(\{\s*\.\.\.)?metadataInicialDoCanal\(\)/);
   });
 
   it.each([
@@ -33,10 +34,9 @@ describe("todo canal criado pela interface nasce em pré-go-live", () => {
     expect(JSON.parse(initial![1]!)).toEqual(metadataInicialDoCanal());
     expect(fn).toContain("case when p_onboarding then '{\"onboarding\":true}'::jsonb");
     // O nome da sessão gerado para o WAHA não pode exceder 54 caracteres (limite do WAHA).
-    // Formato canônico `org_<8>_<12>` (migration 9005, a última da cadeia): contém
-    // o `left(replace(p_org...),8)` que a 0232 do upstream vigiava — a assertion
-    // estrita implica a frouxa.
-    expect(fn).toContain("'org_'||left(replace(p_org::text,'-',''),8)||'_'||left(replace(gen_random_uuid()::text,'-',''),12)");
+    // O formato `org_<8>_<32>` permanece dentro do teto do WAHA e usa uma
+    // identidade aleatória para a reserva da conexão.
+    expect(fn).toContain("'org_'||left(replace(p_org::text,'-',''),8)||'_'||replace(gen_random_uuid()::text,'-','')");
   });
 
   it("reconectar canal parceiro preserva a configuração que já existia", () => {

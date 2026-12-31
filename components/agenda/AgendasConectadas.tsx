@@ -47,6 +47,8 @@ export function AgendasConectadas() {
   } | null>(null);
   const [busy, setBusy] = useState(false);
   const data = query.data;
+  const temConexaoSaudavel = data?.connections.some((c) => c.status === "healthy") ?? false;
+  const temDestinoVivo = data?.calendars.some((c) => c.is_destination && c.can_write) ?? false;
   const sources =
     draft?.sources ?? data?.calendars.filter((c) => c.counts_for_conflicts).map((c) => c.id) ?? [];
   const destination = draft?.destination ?? (data?.calendars.filter((c) => c.is_destination).length === 1 ? data.calendars.find((c) => c.is_destination)?.id : "") ?? "";
@@ -82,10 +84,17 @@ export function AgendasConectadas() {
           )}
         </p>
       </div>
+      {temConexaoSaudavel && !temDestinoVivo && (
+        <p role="alert" className="text-sm text-destructive">
+          {t(
+            "Sua conta Google está conectada, mas nenhuma agenda está marcada como destino dos novos compromissos. Escolha uma agenda de destino e salve.",
+          )}
+        </p>
+      )}
       {query.isLoading && <p className="text-xs text-text-muted">{t("Carregando agendas…")}</p>}
       {query.isError && (
         <div role="alert" className="space-y-2">
-          <p className="text-xs text-error">{t("Não foi possível carregar suas agendas.")}</p>
+          <p className="text-xs text-error-fg">{t("Não foi possível carregar suas agendas.")}</p>
           <Button onClick={() => void query.refetch()} variant="outline" size="sm">
             {t("Tentar novamente")}
           </Button>
@@ -116,7 +125,7 @@ export function AgendasConectadas() {
             </Button>
           </div>
           {connection.last_sync_error && (
-            <p role="alert" className="text-xs text-error">
+            <p role="alert" className="text-xs text-error-fg">
               {connection.last_sync_error}
             </p>
           )}
@@ -174,7 +183,7 @@ export function AgendasConectadas() {
                   </p>
                 )}
                 {calendar.sync_error && (
-                  <p role="alert" className="text-xs text-error">
+                  <p role="alert" className="text-xs text-error-fg">
                     {calendar.sync_error}
                   </p>
                 )}

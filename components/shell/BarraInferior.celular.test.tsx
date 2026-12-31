@@ -34,7 +34,7 @@ vi.mock("@/hooks/auth/AuthProvider", () => ({
   }),
 }));
 vi.mock("@/hooks/i18n/useT", () => ({ useT: () => (s: string) => s }));
-vi.mock("next/navigation", () => ({ usePathname: () => estado.caminho }));
+vi.mock("next/navigation", () => ({ usePathname: () => estado.caminho, useRouter: () => ({ prefetch: vi.fn() }) }));
 // Os contadores leem React Query; a presença deles tem teste próprio. Aqui
 // interessa que a barra os POSICIONE, então viram marcas visíveis.
 vi.mock("@/components/shell/ContadorDaFila", () => ({
@@ -89,6 +89,17 @@ describe("a barra de abas do celular", () => {
     // Igualdade de caminho apagaria a barra inteira justamente na tela de
     // conversa, que é onde se passa mais tempo no celular.
     expect(inbox.getAttribute("aria-current")).toBe("page");
+    estado.caminho = "/app/inbox";
+  });
+
+  it.each(["/app/kanban", "/app/pipelines/funil-1"])("a aba Funis fica acesa em %s", (caminho) => {
+    // A aba aponta para `/app/kanban`, que com um funil só redireciona para o
+    // quadro em `/app/pipelines/<id>`: ela acendia no toque e apagava em seguida.
+    estado.role = "admin";
+    estado.caminho = caminho;
+    montar();
+    expect(screen.getByRole("link", { name: /Funis/ }).getAttribute("aria-current")).toBe("page");
+    expect(screen.getByRole("link", { name: /Inbox/ }).getAttribute("aria-current")).toBeNull();
     estado.caminho = "/app/inbox";
   });
 

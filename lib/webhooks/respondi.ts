@@ -23,7 +23,7 @@
  * inalterado — é o requisito explícito de preservar o comportamento atual.
  */
 import type { MappedLead } from "@/lib/webhooks/inbound";
-import { normalizePhoneBR } from "@/lib/webhooks/inbound";
+import { ehChaveDeAnuncio, normalizePhoneBR, valorDaChaveDeAnuncio } from "@/lib/webhooks/inbound";
 
 interface RespondiRawAnswer {
   answer: unknown;
@@ -227,13 +227,23 @@ export function mapRespondiPayload(payload: RespondiPayload): RespondiMapped {
   // antes de captar. Nenhuma delas começa com "utm_" nos envios reais
   // observados (Respondi não manda UTM neste payload); se um dia mandar,
   // cai em source_metadata como o resto do produto espera.
+  //
+  // O mesmo vale para as chaves de ANÚNCIO (issue #3149): o Respondi não tem
+  // campo nativo para o clique, então a pergunta do formulário vem com o rótulo
+  // (`fbclid`, `gclid`…), e uma pergunta assim era gravada como campo do card —
+  // o clique do anúncio sumia antes de chegar à atribuição do contato. Agora
+  // ela segue a MESMA lista (`CHAVES_DE_ANUNCIO`) e o MESMO destino dos outros
+  // caminhos: `source_metadata`.
   const matchedTitles = new Set(Object.values(RESPONDI_QUESTION_ALIASES).flat());
   const source_metadata: Record<string, string> = {};
   for (const [title, value] of Object.entries(answers)) {
     if (matchedTitles.has(title)) continue;
     if (typeof value !== "string" || !value.trim()) continue;
-    if (title.toLowerCase().startsWith("utm_")) {
-      source_metadata[title.toLowerCase()] = value.trim();
+    const chave = title.toLowerCase();
+    if (chave.startsWith("utm_")) source_metadata[chave] = value.trim();
+    else if (ehChaveDeAnuncio(chave)) {
+      const valorDeAnuncio = valorDaChaveDeAnuncio(chave, value.trim());
+      if (valorDeAnuncio !== null) source_metadata[chave] = valorDeAnuncio;
     } else {
       custom_fields[`respondi_q_${slugifyQuestion(title)}`] = value.trim();
     }
@@ -284,13 +294,16 @@ export function respondiLeadTitle(mapped: RespondiMapped): string {
  * Para a RECUSA existe `buildContactConsentDenial`, e a diferença entre as
  * duas não é estética — ver o cabeçalho dela.
  */
-export function buildContactConsentGrant(formId: string | null): {
+export function buildContactConsentGrant(
+  formId: string | null,
+  source = "webhook:respondi",
+): {
   marketing: { granted_at: string; source: string; version: string | null };
   transactional: { granted_at: null; source: null; version: null };
   profiling: { granted_at: null; source: null; version: null };
 } {
   return {
-    marketing: { granted_at: new Date().toISOString(), source: "webhook:respondi", version: formId },
+    marketing: { granted_at: new Date().toISOString(), source, version: formId },
     transactional: { granted_at: null, source: null, version: null },
     profiling: { granted_at: null, source: null, version: null },
   };
@@ -323,7 +336,10 @@ export function buildContactConsentGrant(formId: string | null): {
  * antigo (o `deriveLgpdFromContact` do agent-engine, o relatório de
  * conformidade) continua lendo "não concedido", que também é verdade.
  */
-export function buildContactConsentDenial(formId: string | null): {
+export function buildContactConsentDenial(
+  formId: string | null,
+  source = "webhook:respondi",
+): {
   marketing: { granted_at: null; declined_at: string; source: string; version: string | null };
   transactional: { granted_at: null; source: null; version: null };
   profiling: { granted_at: null; source: null; version: null };
@@ -332,7 +348,7 @@ export function buildContactConsentDenial(formId: string | null): {
     marketing: {
       granted_at: null,
       declined_at: new Date().toISOString(),
-      source: "webhook:respondi",
+      source,
       version: formId,
     },
     transactional: { granted_at: null, source: null, version: null },

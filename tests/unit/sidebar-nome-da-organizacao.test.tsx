@@ -24,7 +24,10 @@ import { MarcaDaInstalacaoProvider } from "@/lib/branding/contexto";
  * mostrasse os dois passaria.
  */
 
-vi.mock("next/navigation", () => ({ usePathname: () => "/app/inbox" }));
+vi.mock("next/navigation", () => ({
+  usePathname: () => "/app/inbox",
+  useRouter: () => ({ prefetch: vi.fn() }),
+}));
 // O tema efetivo é mutável para os casos de logo escuro medirem a troca de
 // logo junto com o tema — o bug reportado ("nem sempre a logo altera junto").
 let temaResolvido: "light" | "dark" = "light";
@@ -41,6 +44,9 @@ vi.mock("@/components/connections/ConnectionHealthDot", () => ({
 // número não é o objeto destes casos (o dele mora em contador-de-casos.test.tsx).
 vi.mock("@/components/shell/ContadorDeCasos", () => ({ ContadorDeCasos: () => null }));
 vi.mock("@/components/shell/ContadorDaFila", () => ({ ContadorDaFila: () => null }));
+// O de tarefas lê a lista pelo React Query, e sem provider ele lança: o número
+// dele mora em contador-de-tarefas.test.tsx.
+vi.mock("@/components/shell/ContadorDeTarefas", () => ({ ContadorDeTarefas: () => null }));
 vi.mock("@/components/shell/VersionFooter", () => ({ VersionFooter: () => null }));
 
 /**

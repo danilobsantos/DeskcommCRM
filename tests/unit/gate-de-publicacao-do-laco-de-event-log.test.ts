@@ -136,7 +136,9 @@ describe("o gate de publicação das imagens de fundo (#604)", () => {
     expect(job).toContain("sonda-do-laco-de-event-log.ts");
     expect(job).toContain('"ok":true');
     expect(job).toContain("event-log drain: laço carregado");
-    expect(job).toContain("docker exec cron-smoke grep -q 'api/v1/cron/event-log-drain' /etc/crontabs/root");
+    expect(job).toContain("docker exec sched sh -lc");
+    expect(job).toContain("crontab -l 2>/dev/null || cat /etc/crontabs/root");
+    expect(job).toContain("grep -q 'api/v1/cron/event-log-drain' cron.txt");
     // "Contêiner de pé" seria `docker ps` e mais nada: o defeito da #648 passa
     // por esse teste. O job tem que falhar por conteúdo, não por existência.
     expect(job).not.toMatch(/^\s+run: \|\n\s+docker ps -q/m);
@@ -150,18 +152,19 @@ describe("o gate de publicação das imagens de fundo (#604)", () => {
     // inteira de desfechos é imagens-ok-so-aceita-pulo-declarado.test.ts.
     // Concatenação, e não template literal: dentro de um template, `${{` é
     // sintaxe de expressão e o arquivo não compila.
-    expect(fachada).toContain("imagens-de-fundo-sobem: ${{ needs." + JOB_DE_FUNDO + ".result }}");
-    expect(fachada).toContain('needs.imagens-de-fundo-sobem.result }}" = "success"');
+    expect(fachada).toContain("FUNDO: ${{ needs." + JOB_DE_FUNDO + ".result }}");
+    expect(fachada).toContain('[ "$FUNDO" = "success" ]');
     // `always()` na fachada é o que faz um job pulado reprovar em vez de sumir.
     expect(fachada).toContain("if: always()");
   });
 
-  // O fork não pula build em PR (sem economia de alcance): nenhum `if:` na
-  // altura do job — ele roda em todo evento.
-  it("sem pulo: em tag, main, production e PR ele roda", () => {
+  // O único pulo permitido é PR sem arquivo de imagem alcançado; o agregador
+  // reprova qualquer outro `skipped`.
+  it("só pula quando o PR não alcança nenhuma imagem", () => {
     const job = blocoDoJob(JOB_DE_FUNDO);
-    expect(job.match(/^\s{4}if:.*$/gm)).toBeNull();
-    expect(job).toMatch(/^\s{4}permissions:\n\s{6}contents: read$/m);
+    expect(job).toContain("needs.a-tag-veio-da-production.outputs.imagem == 'sim'");
+    expect(job).toContain("(github.event_name == 'pull_request' || needs.build-and-push.result == 'success')");
+    expect(job).toMatch(/^ {4}permissions:\n {6}contents: read\n {6}packages: read$/m);
   });
 
   it("o canal `stable` não anda sobre um worker/scheduler que não sobe", () => {

@@ -22,10 +22,12 @@
  * `app/api/v1/leads/[id]/clone/route.ts`.
  */
 import type { CreateLeadInput } from "@/lib/schemas";
+import type { FaturacaoDoNegocio } from "@/lib/leads/faturacao";
+import { removerProvaMetaLeadSubmitted } from "@/lib/leads/prova-meta-lead-submitted";
 import { type ModoReabertura } from "@/lib/leads/reabertura";
 
 /** O negócio de origem, como a rota o lê do banco. */
-export interface OrigemParaClonar {
+export interface OrigemParaClonar extends FaturacaoDoNegocio {
   id: string;
   pipeline_id: string;
   status: string;
@@ -33,6 +35,10 @@ export interface OrigemParaClonar {
   description?: string | null;
   contact_id?: string | null;
   value_cents?: number | null;
+  /** O recorrente viaja com o valor único (fatia 1 da #3602). */
+  recurring_value_cents?: number | null;
+  recurring_period?: "monthly" | null;
+  recurring_months?: number | null;
   currency?: string | null;
   owner_user_id?: string | null;
   owner_agent_id?: string | null;
@@ -178,7 +184,7 @@ export function escolheEtapaDeDestino(
  * O que o clone herda da origem — e o que ele NÃO herda.
  *
  * Herda o conteúdo do negócio (título, descrição, contato, valor, moeda, dono,
- * previsão, tags, campos personalizados) e registra de onde veio em
+ * previsão, tags, campos personalizados, faturação) e registra de onde veio em
  * `source_metadata.clonado_de`. Não herda:
  *
  * - `external_id` — é a chave do pedido na origem; repetir o valor colide com
@@ -186,8 +192,8 @@ export function escolheEtapaDeDestino(
  *   nem nasceria;
  * - `status`/`lost_reason`/`closed_at` — o clone NASCE aberto (o banco fecha pelo
  *   trigger da etapa, que aqui é sempre uma etapa aberta);
- * - `position_in_stage` — quem posiciona é o handler de criação (MAX + 1000), que
- *   é quem conhece o fim da fila da etapa escolhida.
+ * - `position_in_stage` — quem posiciona é o handler de criação (MIN − 1000, o
+ *   TOPO da etapa — #3461), que é quem conhece a fila da etapa escolhida.
  *
  * ⚠️ `custom_fields` vem INTEIRO, inclusive chaves que o funil de destino não
  * declara em `settings.fields` — e já foi filtrado, por uma rodada que tratou a
@@ -205,6 +211,8 @@ export function montaPayloadDoClone(
   etapa: EtapaDoFunil,
 ): CreateLeadInput & {
   custom_fields: Record<string, unknown>;
+  custom_fields_da_origem: Record<string, unknown>;
+  faturacao_da_origem: FaturacaoDoNegocio;
   source_metadata: Record<string, unknown>;
   dono_herdado: true;
   /** `null` para origem aberta; o id da origem quando a clonagem É a retomada. */
@@ -221,6 +229,14 @@ export function montaPayloadDoClone(
     description: origem.description ?? null,
     contact_id: origem.contact_id ?? null,
     value_cents: origem.value_cents ?? null,
+    // O RECORRENTE vai junto (fatia 1 da #3602): trocar de funil é o caminho
+    // que a P-01 manda usar, e levar só o setup deixaria metade do contrato no
+    // funil antigo sem que ninguém visse a mensalidade sumir. O
+    // `createLeadHandler` normaliza o trio (recorrente sem periodicidade nasce
+    // mensal; sem recorrente, duração não fica órfã).
+    recurring_value_cents: origem.recurring_value_cents ?? null,
+    recurring_period: origem.recurring_period ?? null,
+    recurring_months: origem.recurring_months ?? null,
     currency: origem.currency ?? "BRL",
     ...dono,
     // O dono é o da origem: se ele não pode mais ser dono, o clone nasce sem
@@ -230,8 +246,22 @@ export function montaPayloadDoClone(
     tags: origem.tags ?? [],
     source: origem.source ?? "manual",
     custom_fields: origem.custom_fields ?? {},
+    // O que já estava gravado não é julgado de novo pelo padrão do destino (#2730).
+    custom_fields_da_origem: origem.custom_fields ?? {},
+    // A FATURAÇÃO vai junto (#6420): sem ela, o negócio de uma empresa chegava ao
+    // outro funil como «o próprio contato», e a fatura sairia para a pessoa.
+    // Viaja como dado HERDADO, e não como `billing_*` no corpo: esse caminho é
+    // recusado com o módulo desligado, e a troca de funil quebraria em toda
+    // instalação que não o ligou.
+    faturacao_da_origem: {
+      billing_to: origem.billing_to ?? null,
+      billing_company_name: origem.billing_company_name ?? null,
+      billing_tax_id: origem.billing_tax_id ?? null,
+      billing_address: origem.billing_address ?? null,
+      billing_address_same_as_delivery: origem.billing_address_same_as_delivery ?? true,
+    },
     source_metadata: {
-      ...(origem.source_metadata ?? {}),
+      ...removerProvaMetaLeadSubmitted(origem.source_metadata),
       clonado_de: {
         lead_id: origem.id,
         pipeline_id: origem.pipeline_id,

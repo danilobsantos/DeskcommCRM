@@ -41,10 +41,50 @@ let tabela: Linha[];
 const base = { severity: "warn", body: null, created_at: "2026-10-16T12:00:00Z" };
 function semear() {
   tabela = [
-    { ...base, id: ID.empresa, organization_id: ORG, para_user_id: null, kind: "handoff", title: "Da empresa", ref_kind: null, ref_id: null, status: "open" },
-    { ...base, id: ID.daAna, organization_id: ORG, para_user_id: ANA, kind: "task_due", title: "Ligar para o cliente", ref_kind: "task", ref_id: "t-ana", status: "open" },
-    { ...base, id: ID.doBruno, organization_id: ORG, para_user_id: BRUNO, kind: "task_overdue", title: "Enviar contrato", ref_kind: "task", ref_id: "t-bruno", status: "open" },
-    { ...base, id: ID.vizinha, organization_id: VIZINHA, para_user_id: ANA, kind: "task_due", title: "De outra org", ref_kind: "task", ref_id: "t-viz", status: "open" },
+    {
+      ...base,
+      id: ID.empresa,
+      organization_id: ORG,
+      para_user_id: null,
+      kind: "handoff",
+      title: "Da empresa",
+      ref_kind: null,
+      ref_id: null,
+      status: "open",
+    },
+    {
+      ...base,
+      id: ID.daAna,
+      organization_id: ORG,
+      para_user_id: ANA,
+      kind: "task_due",
+      title: "Ligar para o cliente",
+      ref_kind: "task",
+      ref_id: "t-ana",
+      status: "open",
+    },
+    {
+      ...base,
+      id: ID.doBruno,
+      organization_id: ORG,
+      para_user_id: BRUNO,
+      kind: "task_overdue",
+      title: "Enviar contrato",
+      ref_kind: "task",
+      ref_id: "t-bruno",
+      status: "open",
+    },
+    {
+      ...base,
+      id: ID.vizinha,
+      organization_id: VIZINHA,
+      para_user_id: ANA,
+      kind: "task_due",
+      title: "De outra org",
+      ref_kind: "task",
+      ref_id: "t-viz",
+      status: "open",
+    },
   ];
 }
 
@@ -59,7 +99,10 @@ function casaOr(linha: Linha, filtro: string): boolean {
   });
 }
 
-function admin() {
+/** `foraDaVista`: os ids que a policy não devolve à sessão. O servidor não a tem. */
+let foraDaVista: string[] = [];
+let leituraFalha = false;
+function cliente(ocultos: () => string[] = () => []) {
   return {
     from(nome: string) {
       expect(nome).toBe("agent_inbox_items");
@@ -67,10 +110,17 @@ function admin() {
       const ors: string[] = [];
       let patch: Linha | null = null;
       // `sem` = mutação sem RETURNING; `linha` = pediu linhas de volta;
-      // `contagem` = o `head: true` do distrato `open_count` (GET).
+      // `contagem` = o `head: true` do count do GET.
       let modo: "sem" | "linha" | "contagem" = "sem";
+      let ids: string[] | null = null;
       const alvo = () =>
-        tabela.filter((l) => eqs.every(([c, v]) => v === null ? l[c] === null : l[c] === v) && ors.every((f) => casaOr(l, f)));
+        tabela.filter(
+          (l) =>
+            !ocultos().includes(l.id!) &&
+            (ids === null || ids.includes(l.id!)) &&
+            eqs.every(([c, v]) => (v === null ? l[c] === null : l[c] === v)) &&
+            ors.every((f) => casaOr(l, f)),
+        );
       const resultado = () => {
         // O PostgREST ≤14.3 na produção (v12.2.11) devolve 42703 quando uma
         // MUTAÇÃO pede `or=` E RETURNING na mesma requisição — é o bug que
@@ -81,11 +131,18 @@ function admin() {
           return {
             data: null,
             count: null,
-            error: { code: "42703", message: `column agent_inbox_items.para_user_id does not exist`, details: null, hint: null },
+            error: {
+              code: "42703",
+              message: `column agent_inbox_items.para_user_id does not exist`,
+              details: null,
+              hint: null,
+            },
           };
         }
         const linhas = alvo();
         if (patch) for (const l of linhas) Object.assign(l, patch);
+        if (leituraFalha)
+          return { data: null, count: null, error: { message: "statement timeout" } };
         return modo === "contagem"
           ? { data: null, count: linhas.length, error: null }
           : { data: linhas.map((l) => ({ ...l })), error: null };
@@ -111,8 +168,20 @@ function admin() {
           ors.push(f);
           return cadeia;
         },
+        in(_c: string, v: string[]) {
+          ids = v;
+          return cadeia;
+        },
         order: () => cadeia,
         limit: () => cadeia,
+        range: (inicio: number, fim: number) => {
+          const todas = alvo();
+          return Promise.resolve({
+            data: todas.slice(inicio, fim + 1).map((l) => ({ ...l })),
+            error: null,
+            count: todas.length,
+          });
+        },
         maybeSingle: async () => {
           const r = resultado();
           return { data: r.data?.[0] ?? null, error: r.error };
@@ -130,9 +199,11 @@ function autenticado() {
     select: () => cadeia,
     eq: () => cadeia,
     in: () => cadeia,
-    then: (resolve: (r: unknown) => unknown) => Promise.resolve({ data: [], error: null }).then(resolve),
+    then: (resolve: (r: unknown) => unknown) =>
+      Promise.resolve({ data: [], error: null }).then(resolve),
   };
-  return { from: () => cadeia };
+  const sessao = cliente(() => foraDaVista);
+  return { from: (nome: string) => (nome === "agent_inbox_items" ? sessao.from(nome) : cadeia) };
 }
 
 function comoUsuario(userId: string) {
@@ -148,7 +219,10 @@ async function centralDe(userId: string) {
   const r = await GET(new NextRequest("http://localhost/api/v1/ai/inbox"));
   expect(r.status).toBe(200);
   const { data } = await r.json();
-  return { ids: (data.items as { id: string }[]).map((i) => i.id).sort(), aberto: data.open_count as number };
+  return {
+    ids: (data.items as { id: string }[]).map((i) => i.id).sort(),
+    aberto: data.open_count as number,
+  };
 }
 
 const statusDe = (id: string) => tabela.find((l) => l.id === id)!.status;
@@ -156,8 +230,14 @@ const statusDe = (id: string) => tabela.find((l) => l.id === id)!.status;
 beforeEach(() => {
   vi.clearAllMocks();
   semear();
-  vi.mocked(createAdminClient).mockImplementation(() => admin() as unknown as ReturnType<typeof createAdminClient>);
-  vi.mocked(createClient).mockResolvedValue(autenticado() as unknown as Awaited<ReturnType<typeof createClient>>);
+  foraDaVista = [];
+  leituraFalha = false;
+  vi.mocked(createAdminClient).mockImplementation(
+    () => cliente() as unknown as ReturnType<typeof createAdminClient>,
+  );
+  vi.mocked(createClient).mockResolvedValue(
+    autenticado() as unknown as Awaited<ReturnType<typeof createClient>>,
+  );
 });
 
 describe("Central: o aviso com destinatário é só dele", () => {
@@ -181,12 +261,37 @@ describe("Central: o aviso com destinatário é só dele", () => {
     comoUsuario(ANA);
     const patch = (id: string) =>
       PATCH(
-        new NextRequest(`http://localhost/api/v1/ai/inbox/${id}`, { method: "PATCH", body: JSON.stringify({ status: "resolved" }) }),
+        new NextRequest(`http://localhost/api/v1/ai/inbox/${id}`, {
+          method: "PATCH",
+          body: JSON.stringify({ status: "resolved" }),
+        }),
         { params: Promise.resolve({ id }) },
       );
     expect((await patch(ID.doBruno)).status).toBe(404);
     expect(statusDe(ID.doBruno)).toBe("open");
     expect((await patch(ID.daAna)).status).toBe(200);
     expect(statusDe(ID.daAna)).toBe("resolved");
+  });
+
+  it("o aviso que a sessão não enxerga some da lista, do contador, do lote e do resolver", async () => {
+    foraDaVista = [ID.empresa];
+    expect(await centralDe(ANA)).toEqual({ ids: [ID.daAna], aberto: 1 });
+    const r = await PATCH(
+      new NextRequest(`http://localhost/api/v1/ai/inbox/${ID.empresa}`, {
+        method: "PATCH",
+        body: JSON.stringify({ status: "resolved" }),
+      }),
+      { params: Promise.resolve({ id: ID.empresa }) },
+    );
+    expect(r.status).toBe(404);
+    expect((await (await resolverTodos()).json()).data).toEqual({ resolved_count: 1 });
+    expect(statusDe(ID.empresa)).toBe("open");
+  });
+
+  it("leitura que falha é erro, e não zero aviso", async () => {
+    leituraFalha = true;
+    comoUsuario(ANA);
+    const r = await GET(new NextRequest("http://localhost/api/v1/ai/inbox"));
+    expect(r.status).toBe(500);
   });
 });

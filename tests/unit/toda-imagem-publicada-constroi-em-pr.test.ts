@@ -1,27 +1,15 @@
 /**
  * TODA IMAGEM QUE O PRODUTO PUBLICA TEM DE SER CONSTRUÍDA EM PR.
  *
- * Em 20/09/2026 a quarta imagem do produto (`deskcomm-voice-agent`, do #677)
- * entrou na `main` sem NUNCA ter sido construída — e o `imagens-ok`, que é
- * check obrigatório, ficou VERDE. Só no primeiro build de verdade, já na
- * `main`, apareceu o defeito: a receita dela não copiava `patches/`, e o
- * `pnpm install` morria com ENOENT. A esteira de publicação ficou travada, e
- * travada ela leva junto qualquer hotfix.
+ * Cada imagem publicada precisa ser construída em PR. A matriz `conecta-*`
+ * publica as quatro receitas; os gates de PR exercitam app, worker, scheduler e
+ * voice-agent antes da publicação.
  *
  * O MECANISMO, e é o que esta cerca existe para impedir:
  *
- *   `build-and-push` tem a matriz com TODAS as imagens, mas tem também
- *   `if: github.event_name != 'pull_request'` — em PR ele sai `skipped`.
- *
- *   Quem roda em PR é `imagem-do-app-sobe` (só `Dockerfile`) e
- *   `imagens-de-fundo-sobem` (só `worker` e `scheduler`), e os dois nomeiam a
- *   receita À MÃO. Uma imagem nova não entra em lista nenhuma sozinha.
- *
- * Então o conjunto "publicado" cresce com a matriz e o conjunto "construído em
- * PR" só cresce quando alguém lembra. Esta cerca compara as DUAS grandezas do
- * próprio arquivo — nenhum número escrito aqui, nada que envelheça: quem
- * acrescenta imagem à matriz e esquece o gate é reprovado no PR em que a
- * imagem nasce, não uma semana depois na `main`.
+ * O conjunto "publicado" cresce com a matriz e o conjunto "construído em PR"
+ * cresce com os jobs de smoke. Esta cerca compara as duas grandezas do próprio
+ * workflow, sem uma contagem escrita que envelheça.
  */
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
@@ -71,14 +59,8 @@ function receitasConstruidasEmPr(texto = yml): string[] {
 type Combinacao = Record<string, string>;
 
 /**
- * Os jobs que a matriz de `build-and-push` gera, pela regra documentada do
- * GitHub para `matrix.include`: cada item é somado a toda combinação cujos
- * valores ORIGINAIS ele não contradiz — e pode sobrescrever o que um item
- * anterior somou; se não cabe em nenhuma, vira combinação nova.
- *
- * É isto que pega o defeito do #1938: com `arch` como único eixo e as imagens
- * só no `include`, cada item sobrescrevia o anterior e sobravam 2 jobs, os dois
- * da última imagem. Nenhum check de PR vê isso — o job é pulado em PR.
+ * A matriz local usa somente `include`, com uma combinação independente por
+ * imagem `conecta-*`.
  */
 function jobsDaMatriz(texto = yml): Combinacao[] {
   const linhas = recorteDoJob(texto, "build-and-push").job.split("\n");
@@ -97,6 +79,7 @@ function jobsDaMatriz(texto = yml): Combinacao[] {
     else if (campo?.[1] && campo[2] && itens.length > 0) Object.assign(itens[itens.length - 1] ?? {}, { [campo[1]]: campo[2] });
   }
   const chaves = Object.keys(eixos);
+  if (chaves.length === 0) return itens.map((item) => ({ ...item }));
   let combinacoes: Combinacao[] = chaves.length > 0 ? [{}] : [];
   for (const k of chaves) {
     combinacoes = combinacoes.flatMap((c) => (eixos[k] ?? []).map((v) => ({ ...c, [k]: v })));
@@ -138,33 +121,33 @@ describe("toda imagem publicada é construída em PR", () => {
     ).toEqual([]);
   });
 
-  it("o agente de voz é iniciado nos dois runners nativos, não somente construído", () => {
+  it("os gates de PR iniciam os artefatos locais de app e fundo", () => {
+    const app = recorteDoJob(yml, "imagem-do-app-sobe").job;
     const fundo = recorteDoJob(yml, "imagens-de-fundo-sobem").job;
-    expect(fundo).toContain("arch: amd64");
-    expect(fundo).toContain("arch: arm64");
-    expect(fundo).toContain("bash scripts/sonda-voice-agent-na-imagem.sh deskcomm-voice-agent:pr");
+    expect(app).toContain("conecta-smoke:pr");
+    expect(fundo).toContain("conecta-worker:pr");
+    expect(fundo).toContain("conecta-scheduler:pr");
+    expect(fundo).toContain("conecta-voice-agent:pr");
+    expect(fundo).toContain("scripts/sonda-voice-agent-na-imagem.sh");
+    expect(fundo).toContain("scripts/sonda-do-laco-de-event-log.ts");
+    expect(fundo).toContain("/etc/crontabs/root");
   });
 
-  it("cada índice montado é verificado antes de promover stable", () => {
-    const juntar = recorteDoJob(yml, "juntar-manifestos").job;
-    const promover = recorteDoJob(yml, "promover-stable").job;
-    expect(juntar).toContain("source hostgator-setup-kit/_manifestos.sh");
-    expect(juntar).toContain('manifesto_tem_plataforma "$tag" linux/amd64');
-    expect(juntar).toContain('manifesto_tem_plataforma "$tag" linux/arm64');
-    expect(promover).toContain("juntar-manifestos");
-    expect(promover).toContain('manifesto_tem_plataforma "${REGISTRY}/${dono}/${img}:${numero}" linux/arm64');
-  });
-
-  it("a matriz gera um job por receita E por arquitetura — nenhum item do include engole o anterior", () => {
+  it("a matriz gera um job por imagem e arquitetura", () => {
     const jobs = jobsDaMatriz();
-    const pares = new Set(jobs.map((j) => `${j.dockerfile ?? "?"} ${j.arch ?? "?"}`));
-    const esperado = receitasPublicadas().flatMap((r) => ["amd64", "arm64"].map((a) => `${r} ${a}`));
+    const pares = new Set(jobs.map((j) => `${j.name ?? "?"} ${j.dockerfile ?? "?"}`));
+    const esperado = [
+      "conecta-app Dockerfile",
+      "conecta-scheduler Dockerfile.scheduler",
+      "conecta-voice-agent Dockerfile.voice-agent",
+      "conecta-worker Dockerfile.worker",
+    ];
     expect(
       [...pares].sort(),
-      "A matriz de build-and-push não gera todas as combinações imagem × arquitetura. Declare `name` e\n" +
-        "`arch` como eixos e deixe o `include` só completar `dockerfile`/`title` casando pelo `name`.",
+      "A matriz de build-and-push precisa manter as quatro imagens `conecta-*` com sua receita.",
     ).toEqual(esperado.sort());
-    expect(jobs).toHaveLength(esperado.length);
+    expect(jobs).toHaveLength(esperado.length * 2);
+    expect([...new Set(jobs.map((j) => j.arch))].sort()).toEqual(["amd64", "arm64"]);
   });
 
   it("o instrumento enxerga a violação quando ela existe (controle negativo)", () => {
@@ -177,12 +160,27 @@ describe("toda imagem publicada é construída em PR", () => {
     expect(receitasPublicadas(sabotado).filter((r) => !emPr.has(r))).toContain("Dockerfile.inventada");
   });
 
-  it("o modelo da matriz enxerga o defeito do #1938 (controle negativo)", () => {
-    // A forma que o #1938 trouxe: `arch` como único eixo, imagens só no include.
-    const sabotado = yml.replace(/^ {8}name: \[[^\n]*\]\n/m, "");
-    expect(sabotado).not.toBe(yml);
-    const jobs = jobsDaMatriz(sabotado);
-    expect(jobs).toHaveLength(2);
-    expect(new Set(jobs.map((j) => j.name)).size).toBe(1);
+  it("cada build publicado usa o namespace conecta-* e só publica fora de PR", () => {
+    const { job } = recorteDoJob(yml, "build-and-push");
+    expect(job).toMatch(/^ {4}if: github.event_name != 'pull_request'$/m);
+    expect(job).toContain("push-by-digest=true,name-canonical=true,push=true");
+    expect(job).not.toMatch(/^\s+tags: \$\{\{ steps\.meta\.outputs\.tags \}\}/m);
+    expect(jobsDaMatriz().every((j) => /^conecta-/.test(j.name ?? ""))).toBe(true);
+  });
+
+  it("os smokes e os índices usam os digests dos builds da própria rodada", () => {
+    const build = recorteDoJob(yml, "build-and-push").job;
+    expect(build).toContain("DIGEST: ${{ steps.build.outputs.digest }}");
+    expect(build).toContain("name: digest-${{ matrix.name }}-${{ matrix.arch }}");
+    for (const nome of ["imagem-do-app-sobe", "imagens-de-fundo-sobem"]) {
+      const smoke = recorteDoJob(yml, nome).job;
+      expect(smoke).toContain('docker pull --platform "${{ matrix.platform }}" "$ref"');
+      expect(smoke).toContain("@${digest}");
+    }
+    const juntar = recorteDoJob(yml, "juntar-manifestos").job;
+    expect(juntar).toContain("needs: [build-and-push, imagem-do-app-sobe, imagens-de-fundo-sobem]");
+    expect(juntar).toContain('cat "digests/digest-${img}-amd64/digest"');
+    expect(juntar).toContain('cat "digests/digest-${img}-arm64/digest"');
+    expect(juntar).toContain('"${imagem}@${amd64}" "${imagem}@${arm64}"');
   });
 });

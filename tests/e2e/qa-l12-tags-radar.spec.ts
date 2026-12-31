@@ -133,6 +133,66 @@ test.describe("Lote 12 — #955 o vocabulário de etiquetas", () => {
     expect((regra as { actions: unknown[] }).actions).toHaveLength(1);
     await expect(page.getByRole("row", { name: new RegExp(novo) })).toBeVisible({ timeout: 30_000 });
     await captura(page, "955-04-renomeada-na-tela");
+
+    // #3507: preserva o controle anterior de renome real e mede a troca só de caixa.
+    const inicioDaConferenciaDeCaixa = performance.now();
+    await test.step("renomear só na caixa conserva os contatos no filtro real", async () => {
+      const nomeDigitado = novo.toUpperCase();
+      await page.getByRole("row", { name: new RegExp(novo) }).getByRole("button", { name: "Renomear" }).click();
+      await expect(page.getByText("Renomear " + novo + " para:")).toBeVisible();
+      await page.getByLabel("Novo nome").fill(nomeDigitado);
+      const [renome] = await Promise.all([
+        page.waitForResponse((resposta) => {
+          const url = new URL(resposta.url());
+          return url.pathname === "/api/v1/tags/vocabulario" && resposta.request().method() === "POST";
+        }),
+        page.getByRole("button", { name: "Confirmar" }).click(),
+      ]);
+      expect(renome.status()).toBe(200);
+      await expect(page.getByRole("row", { name: new RegExp(nomeDigitado) })).toBeVisible();
+      await captura(page, "3507-01-nome-de-exibicao-com-caixa");
+
+      await page.goto("/app/contacts");
+      await page.getByPlaceholder("Buscar por nome, email ou telefone…").fill("Tagueado " + SUFIXO);
+      const contato = (numero: number) => page.getByRole("row", { name: new RegExp("Tagueado " + SUFIXO + " " + numero + "\\b") });
+      // O controle sem etiqueta precisa existir ANTES e sumir DEPOIS do filtro.
+      for (const numero of [1, 2, 3]) await expect(contato(numero)).toBeVisible();
+      await page.getByRole("button", { name: "Tag: todas", exact: true }).click();
+      const [filtro] = await Promise.all([
+        page.waitForResponse((resposta) => {
+          const url = new URL(resposta.url());
+          return url.pathname === "/api/v1/contacts" && url.searchParams.getAll("tag").includes(novo) && resposta.request().method() === "GET";
+        }),
+        page.getByRole("menuitemcheckbox", { name: novo, exact: true }).click(),
+      ]);
+      expect(filtro.status()).toBe(200);
+      await page.keyboard.press("Escape");
+      await expect(contato(1)).toBeVisible();
+      await expect(contato(2)).toBeVisible();
+      await expect(contato(3)).toHaveCount(0);
+      await captura(page, "3507-02-filtro-real-preserva-os-contatos");
+
+      // A prova nova terminou. Restaura só a fixture para os casos anteriores,
+      // que continuam esperando o nome minúsculo depois do renome real.
+      const restauracao = await page.request.post("/api/v1/tags/vocabulario", {
+        data: { acao: "renomear", tag: nomeDigitado, destino: novo },
+        timeout: 5_000,
+      });
+      expect(restauracao.status()).toBe(200);
+      const prazoDoSnapshot = AbortSignal.timeout(5_000);
+      const [aposContatos, aposRegra] = await Promise.all([
+        admin.from("contacts").select("id, tags").eq("organization_id", c.org_id)
+          .in("id", contatos).abortSignal(prazoDoSnapshot),
+        admin.from("automation_rules").select("actions").eq("organization_id", c.org_id)
+          .eq("id", regraId).abortSignal(prazoDoSnapshot).single(),
+      ]);
+      expect(aposContatos.error).toBeNull();
+      expect(aposRegra.error).toBeNull();
+      expect(aposContatos.data?.sort((a, b) => a.id.localeCompare(b.id)))
+        .toEqual([...(cts ?? [])].sort((a, b) => a.id.localeCompare(b.id)));
+      expect(aposRegra.data?.actions).toEqual(regra?.actions);
+    }, { timeout: 30_000 });
+    registra("#3507 etapa adicional ms=" + Math.ceil(performance.now() - inicioDaConferenciaDeCaixa));
   });
 
   test("juntar duas etiquetas não deixa a etiqueta repetida (J24.2)", async ({ page }) => {
@@ -143,11 +203,15 @@ test.describe("Lote 12 — #955 o vocabulário de etiquetas", () => {
     await linha.getByRole("button", { name: "Juntar" }).click();
     await expect(page.getByText(`Juntar ${TAG_C} em outra etiqueta existente:`)).toBeVisible();
 
+    // #2855 — a tela é paginada: o destino é DIGITADO (com sugestões da página
+    // num datalist), porque a etiqueta que fica pode estar em outra página.
     const destino = page.getByLabel("Etiqueta de destino");
-    const opcoes = await destino.locator("option").allInnerTexts();
-    registra(`#955 juntar · opções de destino = ${JSON.stringify(opcoes)}`);
+    const opcoes = await page.locator("#destinos-da-juncao option").evaluateAll((os) =>
+      os.map((o) => (o as HTMLOptionElement).value),
+    );
+    registra(`#955 juntar · sugestões de destino = ${JSON.stringify(opcoes)}`);
     const alvo = `${TAG_A}-renomeada`;
-    await destino.selectOption(alvo);
+    await destino.fill(alvo);
     await captura(page, "955-05-juntar-formulario");
     const resposta = page.waitForResponse(
       (r) => r.url().includes("/api/v1/tags/vocabulario") && r.request().method() === "POST",
@@ -166,7 +230,7 @@ test.describe("Lote 12 — #955 o vocabulário de etiquetas", () => {
     await captura(page, "955-06-juntadas");
   });
 
-  test("excluir avisa quantas regras continuam escrevendo a etiqueta (J24.4)", async ({ page }) => {
+  test("excluir avisa quantas regras continuam citando a etiqueta (J24.4)", async ({ page }) => {
     await login(page, c.users.manager!.email, c.password);
     await page.goto("/app/settings/tags");
     const alvo = `${TAG_A}-renomeada`;
@@ -178,7 +242,7 @@ test.describe("Lote 12 — #955 o vocabulário de etiquetas", () => {
     const texto = await page.locator("body").innerText();
     registra(`#955 excluir · aviso na tela = ${JSON.stringify(texto.slice(texto.indexOf("Excluir " + alvo), texto.indexOf("Excluir " + alvo) + 400))}`);
     await expect(page.getByText("Atenção:")).toBeVisible();
-    await expect(page.getByText(/regra\(s\) de agente continuam escrevendo esta etiqueta/)).toBeVisible();
+    await expect(page.getByText(/regra\(s\) de agente continuam citando esta etiqueta/)).toBeVisible();
     await captura(page, "955-07-excluir-aviso-de-regras");
 
     const resposta = page.waitForResponse(
@@ -196,6 +260,59 @@ test.describe("Lote 12 — #955 o vocabulário de etiquetas", () => {
     registra(`#955 excluir · a REGRA continua = ${JSON.stringify(regra)}`);
     expect(regra, "excluir a etiqueta NÃO apaga a regra").toBeTruthy();
     await captura(page, "955-08-excluida");
+  });
+
+  test("Nova tag cria com nome e cor antes do primeiro uso e recusa o nome repetido (#5012)", async ({ page }) => {
+    const nome = `Atacado ${SUFIXO}`;
+    const naOrganizacao = async () => {
+      const { data, error } = await admin.from("organizations").select("settings").eq("id", c.org_id).single();
+      if (error) throw new Error(`organização: ${error.message}`);
+      const tags = ((data.settings as { tags?: unknown[] } | null)?.tags ?? []) as { tag?: string; cor?: string }[];
+      return tags.filter((entrada) => entrada.tag?.toLowerCase() === nome.toLowerCase());
+    };
+    const ehOPost = (r: { url(): string; request(): { method(): string } }) =>
+      r.url().includes("/api/v1/tags/vocabulario") && r.request().method() === "POST";
+
+    await login(page, c.users.manager!.email, c.password);
+    await page.goto("/app/settings/tags");
+    expect(await naOrganizacao(), "a etiqueta não pode existir antes").toHaveLength(0);
+    try {
+      await page.getByTestId("nova-tag-abrir").click();
+      await page.getByLabel("Nome da tag").fill(nome);
+      const cartao = page.getByTestId("nova-tag");
+      await cartao.getByRole("button", { name: "Verde-água", exact: true }).click();
+      await captura(page, "5012-01-nova-tag-preenchida");
+      const [criacao] = await Promise.all([page.waitForResponse(ehOPost), page.getByTestId("nova-tag-criar").click()]);
+      expect(criacao.status()).toBe(200);
+      await expect(page.getByText(`Tag criada: ${nome}`)).toBeVisible();
+      await expect(page.getByRole("row", { name: new RegExp(nome) })).toBeVisible({ timeout: 30_000 });
+      await captura(page, "5012-02-criada-na-lista");
+      expect(await naOrganizacao()).toMatchObject([{ tag: nome, cor: "#00655a" }]);
+
+      // O editor de etiqueta do contato já a encontra, sem nenhum uso.
+      const sugestoes = await page.request.get(`/api/v1/contact-tags?busca=${encodeURIComponent(nome)}`);
+      expect(sugestoes.status()).toBe(200);
+      expect(((await sugestoes.json()) as { data: string[] }).data).toContain(nome.toLowerCase());
+
+      // Mesmo nome em outra caixa e outra cor: recusa, e a cor gravada não muda.
+      await page.getByTestId("nova-tag-abrir").click();
+      await page.getByLabel("Nome da tag").fill(nome.toUpperCase());
+      await cartao.getByRole("button", { name: "Vermelho", exact: true }).click();
+      const [recusa] = await Promise.all([page.waitForResponse(ehOPost), page.getByTestId("nova-tag-criar").click()]);
+      expect(recusa.status()).toBe(422);
+      await expect(
+        page.getByText("Essa etiqueta já existe. Para mudar a cor dela, use o botão Cor na lista."),
+      ).toBeVisible();
+      await captura(page, "5012-03-nome-repetido-recusado");
+      expect(await naOrganizacao()).toMatchObject([{ tag: nome, cor: "#00655a" }]);
+
+      await page.setViewportSize({ width: 390, height: 844 });
+      const largura = await transbordoDaPagina(page);
+      registra(`#5012 · 390px: scrollWidth=${largura.scrollWidth} clientWidth=${largura.clientWidth}`);
+      await captura(page, "5012-04-no-celular");
+    } finally {
+      await page.request.post("/api/v1/tags/vocabulario", { data: { acao: "excluir", tag: nome } });
+    }
   });
 
   test("quem é viewer e quem é agent NÃO chega à tela", async ({ page }) => {

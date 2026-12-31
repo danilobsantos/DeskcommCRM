@@ -25,15 +25,22 @@ const enviarPushAQuemVeAConversaMock = vi.fn(
 // A decisão de destinatários tem suíte própria (`destinatarios-da-mensagem.test.ts`);
 // aqui só interessa que o handler OBEDEÇA ao que ela decidir.
 const carregarDestinatariosMock = vi.fn(
-  async (..._args: unknown[]): Promise<{ tipo: "todos" } | { tipo: "restrito"; userIds: string[] } | null> => ({
+  async (
+    ..._args: unknown[]
+  ): Promise<{ tipo: "todos" } | { tipo: "restrito"; userIds: string[] } | { tipo: "ninguem" } | null> => ({
     tipo: "todos",
   }),
 );
 vi.mock("./destinatarios-da-mensagem", () => ({
   carregarDestinatariosDaMensagem: (...args: unknown[]) => carregarDestinatariosMock(...args),
 }));
+// A marca da organização (#5886): o handler pergunta a `marcaDaSaida` e o que
+// entra no título depende da CAMADA que venceu o nome. O padrão aqui é a
+// instalação — as duas organizações diriam o mesmo, então nada de prefixo — e
+// cada teste que precisa de marca própria troca a origem.
+const marcaState = { nome: "Marca", origem: "instalacao" };
 vi.mock("@/lib/branding/saida", () => ({
-  marcaDaSaida: async () => ({ nome: "Marca" }),
+  marcaDaSaida: async () => ({ nome: marcaState.nome, origens: { nome: marcaState.origem, cor: marcaState.origem } }),
 }));
 vi.mock("./web_push", () => ({
   // Referências indiretas de propósito: o factory do `vi.mock` é hoisted
@@ -59,6 +66,20 @@ vi.mock("./web_push", () => ({
 // desativado, #2329, lê `channel_sessions`), então a trava é `from("contacts")`,
 // não `createAdminClient`.
 const fromMock = vi.fn();
+/**
+ * Leitura sem linha, para qualquer tabela. O handler lê `organizations` (o
+ * idioma e o fuso dos títulos) antes de montar o push: sem locale, o título
+ * sai no padrão (pt-BR). Cada teste que precisa de uma linha troca isto.
+ */
+function semLinha() {
+  const q: Record<string, unknown> = {};
+  Object.assign(q, {
+    select: () => q,
+    eq: () => q,
+    maybeSingle: async () => ({ data: null, error: null }),
+  });
+  return q;
+}
 const createAdminClientMock = vi.fn(() => ({ from: fromMock }) as unknown);
 vi.mock("@/lib/supabase/admin", () => ({
   createAdminClient: () => createAdminClientMock(),
@@ -83,12 +104,15 @@ function grupoRow(payload: Record<string, unknown> = {}) {
 describe("webPushInboundHandler", () => {
   beforeEach(() => {
     state.vapidPronto = false;
+    marcaState.nome = "Marca";
+    marcaState.origem = "instalacao";
     enviarPushDaOrgMock.mockClear();
     enviarPushAoUsuarioMock.mockClear();
     enviarPushAQuemVeAConversaMock.mockClear();
     carregarDestinatariosMock.mockClear();
     createAdminClientMock.mockClear();
-    fromMock.mockClear();
+    fromMock.mockReset();
+    fromMock.mockImplementation(semLinha);
   });
 
   it("pula quando VAPID não está configurado", async () => {
@@ -143,6 +167,93 @@ describe("webPushInboundHandler", () => {
       expect(result).toMatchObject({ status: "skipped", detail: "sem_conversa" });
       expect(enviarPushDaOrgMock).not.toHaveBeenCalled();
       expect(enviarPushAQuemVeAConversaMock).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("a foto do contato no push é da organização dele", () => {
+    it.each([
+      ["org1/avatars/ct.jpg", "https://storage.test/org1/avatars/ct.jpg"],
+      ["org2/avatars/ct.jpg", null],
+      ["org1/../org2/avatars/ct.jpg", null],
+    ])("caminho %s", async (caminho, icone) => {
+      state.vapidPronto = true;
+      const assinar = vi.fn(async (c: string) => ({ data: { signedUrl: `https://storage.test/${c}` }, error: null }));
+      createAdminClientMock.mockReturnValue({ from: fromMock, storage: { from: () => ({ createSignedUrl: assinar }) } });
+      fromMock.mockImplementation(() => {
+        const q = {
+          select: () => q,
+          eq: () => q,
+          maybeSingle: async () => ({ data: { display_name: "Maria", avatar_storage_path: caminho }, error: null }),
+        };
+        return q;
+      });
+      await webPushInboundHandler.handle({
+        id: "e-foto", organization_id: "org1", event_type: "message.received", entity_kind: "message", entity_id: "m-foto",
+        payload: { conversation_id: "conv-foto", contact_id: "ct", body_preview: "oi", type: "text" },
+        metadata: {}, consumed_by: [], attempts: 0,
+      });
+      createAdminClientMock.mockReturnValue({ from: fromMock });
+      expect(assinar).toHaveBeenCalledTimes(icone ? 1 : 0);
+      expect(enviarPushAQuemVeAConversaMock.mock.calls[0]![2].icon ?? null).toBe(icone);
+    });
+  });
+
+  describe("a empresa do chamado no título (#5886)", () => {
+    beforeEach(() => {
+      state.vapidPronto = true;
+      // O contato da conversa: é o que o handler lê para montar o "quem".
+      fromMock.mockImplementation(() => {
+        const q = {
+          select: () => q,
+          eq: () => q,
+          maybeSingle: async () => ({ data: { display_name: "Maria" }, error: null }),
+        };
+        return q;
+      });
+    });
+
+    function inboundRow(payload: Record<string, unknown> = {}) {
+      return {
+        id: "e-marca",
+        organization_id: "org1",
+        event_type: "message.received",
+        entity_kind: "message",
+        entity_id: "m-marca",
+        payload: { conversation_id: "conv-marca", contact_id: "ct-marca", body_preview: "oi", type: "text", ...payload },
+        metadata: {},
+        consumed_by: [],
+        attempts: 0,
+      };
+    }
+
+    /**
+     * O QUE O DEFEITO DEIXAVA PASSAR: o handler lia a marca e a descartava
+     * (`void input.brand`), então os dois pushs de quem atende duas empresas
+     * eram o mesmo texto. Agora o título diz de qual organização veio.
+     */
+    it("marca DA ORGANIZAÇÃO entra no título, antes do contato", async () => {
+      marcaState.nome = "Clínica A";
+      marcaState.origem = "organizacao";
+      await webPushInboundHandler.handle(inboundRow());
+      const payload = enviarPushAQuemVeAConversaMock.mock.calls[0]![2];
+      expect(payload.title).toBe("Clínica A · Maria");
+    });
+
+    it("sem nome do contato, o título ainda diz a empresa", async () => {
+      marcaState.nome = "Clínica A";
+      marcaState.origem = "organizacao";
+      fromMock.mockImplementation(semLinha);
+      await webPushInboundHandler.handle(inboundRow({ contact_id: undefined }));
+      expect(enviarPushAQuemVeAConversaMock.mock.calls[0]![2].title).toBe("Clínica A · Nova mensagem");
+    });
+
+    it("marca que veio da instalação não vira prefixo — nenhuma organização a reivindica", async () => {
+      marcaState.nome = "Marca da instalação";
+      marcaState.origem = "instalacao";
+      await webPushInboundHandler.handle(inboundRow());
+      const payload = enviarPushAQuemVeAConversaMock.mock.calls[0]![2];
+      expect(payload.title).toBe("Maria");
+      expect(payload.title).not.toContain("·");
     });
   });
 
@@ -245,6 +356,14 @@ describe("webPushInboundHandler", () => {
       expect(carregarDestinatariosMock).toHaveBeenCalledTimes(1);
     });
 
+    it("a IA conduz ('ninguem') → nenhum push, sem ler o contato", async () => {
+      carregarDestinatariosMock.mockResolvedValueOnce({ tipo: "ninguem" });
+      const result = await webPushInboundHandler.handle(inboundRow({ contact_id: "ct-1" }));
+      expect(result).toMatchObject({ status: "skipped", detail: "ia_conduz" });
+      expect(enviarPushAQuemVeAConversaMock).not.toHaveBeenCalled();
+      expect(fromMock).not.toHaveBeenCalledWith("contacts");
+    });
+
     it("grupo NÃO passa pela regra de responsável — só pela de visibilidade", async () => {
       await webPushInboundHandler.handle(grupoRow());
       expect(carregarDestinatariosMock).not.toHaveBeenCalled();
@@ -305,6 +424,73 @@ describe("webPushInboundHandler", () => {
       expect(result.status).toBe("skipped");
       expect(enviarPushAoUsuarioMock).not.toHaveBeenCalled();
       expect(enviarPushAQuemVeAConversaMock).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("o que cada produtor declara para a tela bloqueada", () => {
+    beforeEach(() => {
+      state.vapidPronto = true;
+    });
+
+    function inbound(payload: Record<string, unknown>) {
+      return {
+        id: "e-tb",
+        organization_id: "org1",
+        event_type: "message.received",
+        entity_kind: "message",
+        entity_id: "m-tb",
+        payload: { conversation_id: "conv-1", ...payload },
+        metadata: {},
+        consumed_by: [],
+        attempts: 0,
+      };
+    }
+
+    it("áudio diz 'Áudio' (nunca 'Mídia') no corpo e no corpo sem prévia", async () => {
+      await webPushInboundHandler.handle(inbound({ type: "audio", body_preview: "legenda" }));
+      expect(enviarPushAQuemVeAConversaMock.mock.calls[0]![2]).toMatchObject({ body: "Áudio", corpoSemPrevia: "Áudio" });
+    });
+
+    it("texto: a prévia no corpo e 'Nova mensagem' sem prévia", async () => {
+      await webPushInboundHandler.handle(inbound({ type: "text", body_preview: "oi, tudo bem?" }));
+      expect(enviarPushAQuemVeAConversaMock.mock.calls[0]![2]).toMatchObject({
+        body: "oi, tudo bem?",
+        corpoSemPrevia: "Nova mensagem",
+      });
+    });
+
+    it("grupo: título fixo e o mesmo corpo sem prévia", async () => {
+      await webPushInboundHandler.handle(grupoRow({ type: "image" }));
+      expect(enviarPushAQuemVeAConversaMock.mock.calls[0]![2]).toMatchObject({
+        title: "Nova mensagem no grupo",
+        body: "Imagem",
+        corpoSemPrevia: "Imagem",
+      });
+    });
+
+    it("menção: o texto da nota é conteúdo, então não declara corpo sem prévia", async () => {
+      await webPushInboundHandler.handle({
+        ...inbound({ to_user_id: "u-1", body_preview: "nota" }),
+        event_type: "user.mentioned",
+      });
+      expect(enviarPushAQuemVeAConversaMock.mock.calls[0]![2]).not.toHaveProperty("corpoSemPrevia");
+    });
+
+    it.each(["lead.assigned", "lead.won", "lead.lost"])("%s: o título do negócio é quem, e pode aparecer", async (tipo) => {
+      fromMock.mockImplementation(() => {
+        const q = {
+          select: () => q,
+          eq: () => q,
+          maybeSingle: async () => ({ data: { title: "Pedido da Ana", owner_user_id: "u-dono", pipeline_id: "p1" }, error: null }),
+        };
+        return q;
+      });
+      await webPushInboundHandler.handle({ ...inbound({ lead_id: "l1", to_user_id: "u-dono" }), event_type: tipo });
+      expect(enviarPushAoUsuarioMock.mock.calls[0]![2]).toMatchObject({
+        body: "Pedido da Ana",
+        corpoSemPrevia: "Pedido da Ana",
+      });
+      fromMock.mockReset();
     });
   });
 });

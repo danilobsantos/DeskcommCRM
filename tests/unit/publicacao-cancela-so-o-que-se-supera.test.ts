@@ -1,6 +1,6 @@
 /**
  * O publish-image.yml cancela a rodada superada em pull_request E no push da
- * `main` (o `latest` superado é sobrescrito minutos depois), mas NUNCA a de uma
+ * `production` (o `latest` superado é sobrescrito minutos depois), mas NUNCA a de uma
  * tag — é ela que publica a versão e promove `stable`. Aqui a expressão do
  * workflow é AVALIADA nos quatro eventos, não só lida.
  */
@@ -25,6 +25,7 @@ type Contexto = {
   event_name: string;
   ref: string;
   workflow: string;
+  job: string;
   pr?: number;
   matriz: string;
   arquitetura: string;
@@ -43,6 +44,7 @@ function avaliar(expr: string, c: Contexto): unknown {
     .replace(/github\.run_attempt/g, "(c.tentativa ?? '1')")
     .replace(/github\.event_name/g, "c.event_name")
     .replace(/github\.workflow/g, "c.workflow")
+    .replace(/github\.job\b/g, "c.job")
     .replace(/github\.ref\b/g, "c.ref")
     .replace(/matrix\.name/g, "c.matriz")
     .replace(/matrix\.arch/g, "c.arquitetura")
@@ -60,19 +62,21 @@ function interpolar(modelo: string, c: Contexto): string {
 
 const WORKFLOW = "Publicar imagem Docker (GHCR)";
 const EVENTOS = {
-  pr: { event_name: "pull_request", ref: "refs/pull/42/merge", workflow: WORKFLOW, pr: 42, matriz: "deskcommcrm", arquitetura: "amd64" },
-  main: { event_name: "push", ref: "refs/heads/main", workflow: WORKFLOW, matriz: "deskcommcrm", arquitetura: "amd64" },
-  tag: { event_name: "push", ref: "refs/tags/v1.35.0", workflow: WORKFLOW, matriz: "deskcommcrm", arquitetura: "amd64" },
-  dispatch: { event_name: "workflow_dispatch", ref: "refs/heads/main", workflow: WORKFLOW, matriz: "deskcommcrm", arquitetura: "amd64" },
+  pr: { event_name: "pull_request", ref: "refs/pull/42/merge", workflow: WORKFLOW, job: "build-and-push", pr: 42, matriz: "deskcommcrm", arquitetura: "amd64" },
+  main: { event_name: "push", ref: "refs/heads/main", workflow: WORKFLOW, job: "build-and-push", matriz: "deskcommcrm", arquitetura: "amd64" },
+  production: { event_name: "push", ref: "refs/heads/production", workflow: WORKFLOW, job: "build-and-push", matriz: "deskcommcrm", arquitetura: "amd64" },
+  tag: { event_name: "push", ref: "refs/tags/v1.35.0", workflow: WORKFLOW, job: "build-and-push", matriz: "deskcommcrm", arquitetura: "amd64" },
+  dispatch: { event_name: "workflow_dispatch", ref: "refs/heads/main", workflow: WORKFLOW, job: "build-and-push", matriz: "deskcommcrm", arquitetura: "amd64" },
 } satisfies Record<string, Contexto>;
 
 describe("publish-image: cancela só o que se supera", () => {
   const cancela = campo("cancel-in-progress");
   const grupo = campo("group");
 
-  it("cancela PR e push da main; nunca tag nem dispatch", () => {
+  it("cancela PR e push da production; nunca main, tag nem dispatch", () => {
     expect(interpolar(cancela, EVENTOS.pr)).toBe("true");
-    expect(interpolar(cancela, EVENTOS.main)).toBe("true");
+    expect(interpolar(cancela, EVENTOS.main)).toBe("false");
+    expect(interpolar(cancela, EVENTOS.production)).toBe("true");
     expect(interpolar(cancela, EVENTOS.tag)).toBe("false");
     expect(interpolar(cancela, EVENTOS.dispatch)).toBe("false");
   });

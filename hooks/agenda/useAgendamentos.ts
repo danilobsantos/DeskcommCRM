@@ -16,9 +16,15 @@ interface AgendamentoListado {
   fuso: string;
   situacao: string;
   donoId: string | null;
+  donoTipo?: "profissional";
   contatoId: string | null;
   contatoNome: string | null;
   origem?: "ui" | "google_sync";
+  convidadosDaEquipe?: string[];
+  responsaveis?: string[];
+  tipo?: { id: string } | null;
+  /** Presente quando o compromisso é a vaga de uma ocorrência de serviço. */
+  servico?: { occurrence_id: string } | null;
 }
 
 interface AgendamentosResponse {
@@ -56,6 +62,11 @@ export function useAgendamentos(recorte: RecorteDaGrade | null) {
               revision: a.revision,
               titulo: a.titulo,
               responsavelId: a.donoId ?? "",
+              responsavelTipo: a.donoTipo,
+              convidadosDaEquipe: a.convidadosDaEquipe,
+              responsaveis: a.responsaveis ?? [],
+              tipoId: a.tipo?.id ?? null,
+              ...(a.servico ? { duracaoFixa: true } : {}),
               comeca: a.iniciaEm,
               termina: a.terminaEm,
               origem: a.origem ?? "ui",

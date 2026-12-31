@@ -7,7 +7,7 @@ import { audit } from "@/lib/audit";
 import { googleDeProfissionaisHabilitado } from "@/lib/agenda/providers";
 import { desvinculoGoogleSchema, vinculoGoogleSchema } from "@/lib/agenda/provider-google";
 import { podeAdministrarEmpresa } from "@/lib/auth/pode-administrar-empresa";
-import { requireAuth, resolveActiveOrg } from "@/lib/auth/server";
+import { mfaEmDivida, requireAuth, resolveActiveOrg } from "@/lib/auth/server";
 import { ROLE_RANK } from "@/lib/auth/types";
 import { ipDoCliente } from "@/lib/http/ip-do-cliente";
 import { supportWriteError } from "@/lib/impersonate/support";
@@ -49,6 +49,7 @@ export async function vincularGoogleDoProfissional(
   if (!podeAdministrarEmpresa(user, activeOrg) && ROLE_RANK[activeOrg.role] < ROLE_RANK.manager) {
     return { ok: false, error: "Permissão insuficiente." };
   }
+  if (await mfaEmDivida()) return { ok: false, error: "mfa_required" };
 
   const admin = createAdminClient();
   const { data: orgRow, error: orgErr } = await admin
@@ -167,6 +168,7 @@ export async function desvincularGoogleDoProfissional(
   if (!podeAdministrarEmpresa(user, activeOrg) && ROLE_RANK[activeOrg.role] < ROLE_RANK.manager) {
     return { ok: false, error: "Permissão insuficiente." };
   }
+  if (await mfaEmDivida()) return { ok: false, error: "mfa_required" };
 
   const admin = createAdminClient();
   const { data: linhas, error: leErr } = await admin

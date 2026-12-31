@@ -42,6 +42,7 @@ const ESPERA = 60_000;
 const SENHA = `Local-${randomUUID()}!`;
 const SUFIXO = randomUUID().slice(0, 8);
 const CLIENTE = `Maria Souza ${SUFIXO}`;
+const TELEFONE = `+55119${String(Date.now()).slice(-8)}`;
 
 let userId = "";
 let email = "";
@@ -112,7 +113,7 @@ test.beforeAll(async () => {
   });
   etapaEnviado = await inserir("crm_stages", { organization_id: orgId, pipeline_id: funilId, name: "Enviado", slug: "enviado", position: 3 });
   const contato = await inserir("contacts", {
-    organization_id: orgId, display_name: CLIENTE, phone_number: `+55119${String(Date.now()).slice(-8)}`,
+    organization_id: orgId, display_name: CLIENTE, phone_number: TELEFONE,
   });
   negocioId = await inserir("crm_leads", {
     organization_id: orgId, pipeline_id: funilId, stage_id: etapaNovo, contact_id: contato, title: CLIENTE,
@@ -124,6 +125,20 @@ test.afterAll(async () => {
   if (userId) await db.auth.admin.deleteUser(userId);
 });
 
+/**
+ * A tela de Etapas nasce com cada funil RECOLHIDO quando a empresa tem mais de
+ * um (#4083) — e esta organização tem o funil semeado no onboarding MAIS o
+ * «Pedidos» criado aqui. O cabeçalho é o que abre; com um funil só ele já vem
+ * aberto, e um clique cego FECHARIA, daí a checagem do `aria-expanded`.
+ */
+async function abrirOFunil(page: Page, pipelineId: string): Promise<void> {
+  const cabecalho = page.getByTestId(`abrir-funil-${pipelineId}`);
+  if ((await cabecalho.getAttribute("aria-expanded")) === "false") {
+    await cabecalho.click();
+    await expect(cabecalho).toHaveAttribute("aria-expanded", "true");
+  }
+}
+
 test("a etapa marcada avisa a equipe na Central; a vizinha, sem a marca, não", async ({ page }) => {
   test.setTimeout(240_000);
   await page.setViewportSize({ width: 1440, height: 1000 });
@@ -131,6 +146,7 @@ test("a etapa marcada avisa a equipe na Central; a vizinha, sem a marca, não", 
 
   // ---- 1. a chave, pela tela ----
   await page.goto("/app/settings/tenant/pipelines");
+  await abrirOFunil(page, funilId);
   const chave = page.getByTestId(`avisar-${etapaConfirmado}`);
   await expect(chave).toBeVisible({ timeout: ESPERA });
   await expect(chave, "vem desligada").toHaveAttribute("aria-checked", "false");
@@ -151,12 +167,16 @@ test("a etapa marcada avisa a equipe na Central; a vizinha, sem a marca, não", 
   await mover(page, etapaConfirmado);
   await drenar(page);
 
-  // ---- 3. a Central mostra o aviso, sem dado do cliente, e o botão leva ao negócio ----
+  // ---- 3. a Central mostra o contato separado do texto do aviso ----
   await page.goto("/app/ai/inbox");
-  const aviso = page.getByTestId("inbox-item").filter({ hasText: "Negócio entrou em «Pedido confirmado»" });
+  const titulo = "Negócio entrou em «Pedido confirmado»";
+  const aviso = page.getByTestId("inbox-item").filter({ has: page.getByText(titulo, { exact: true }) });
   await expect(aviso).toHaveCount(1, { timeout: ESPERA });
-  await expect(aviso).toContainText("Abra o negócio para dar o próximo passo.");
-  await expect(aviso).not.toContainText(CLIENTE);
+  await expect(aviso.getByText(
+    "Abra o negócio para dar o próximo passo. Este aviso foi pedido na configuração da etapa.",
+    { exact: true },
+  )).toBeVisible();
+  await expect(aviso.getByTestId("inbox-contato")).toHaveText(`${CLIENTE} • ${TELEFONE}`);
   await page.screenshot({ path: path.join(EVIDENCIA, "02-aviso-na-central.png"), fullPage: true });
 
   // ---- 4. a etapa sem a marca não avisa ----

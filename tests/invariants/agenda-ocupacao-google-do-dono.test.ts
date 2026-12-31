@@ -25,8 +25,9 @@ import { GOV_AGENT_A, GOV_AGENT_B, GOV_MANAGER, GOV_ORG, seedGov } from "./gov-h
  * 4. Pertencimento conferido no corpo: quem é de OUTRA organização recebe zero,
  *    mesmo passando o `p_org` certo.
  * 5. `anon` não executa (as duas origens de EXECUTE revogadas).
- * 6. O que volta é ocupação: as colunas são as cinco declaradas, e o TÍTULO do
- *    evento não aparece em lugar nenhum da resposta.
+ * 6. O que volta é ocupação: as colunas são as oito declaradas (as cinco de
+ *    ocupação + identidade/provedor/última sincronização da conexão), e nem o
+ *    TÍTULO do evento nem o endereço da conta aparecem em lugar nenhum da resposta.
  * 7. `service_role` (a ferramenta MCP, sem JWT) continua lendo.
  *
  * Conectar como `postgres` mediria NADA: aqui é `set local role` + claims.
@@ -41,6 +42,7 @@ const ORG_VIZINHA = randomUUID();
 const USUARIO_DA_VIZINHA = randomUUID();
 const CONEXAO_DO_DONO = randomUUID();
 const CONEXAO_DO_GERENTE = randomUUID();
+const PROFISSIONAL_EXTERNO = randomUUID();
 
 const TITULO_SIGILOSO = "Cirurgia sigilosa — paciente Fulano";
 const INICIO = "2030-03-12T13:00:00.000Z";
@@ -122,9 +124,38 @@ beforeAll(async () => {
       [GOV_ORG, conexao, `ev-${conexao}`, TITULO_SIGILOSO, INICIO, FIM],
     );
   }
+  await pool.query(
+    "insert into providers(id, organization_id, name) values ($1, $2, 'Profissional de teste')",
+    [PROFISSIONAL_EXTERNO, GOV_ORG],
+  );
+  await pool.query(
+    "update calendar_connection_calendars set provider_id = $1 where organization_id = $2 and connection_id = $3",
+    [PROFISSIONAL_EXTERNO, GOV_ORG, CONEXAO_DO_GERENTE],
+  );
 });
 
 afterAll(() => pool.end());
+
+describe("ocupação do profissional externo sob RLS", () => {
+  const sql = "select * from public.fn_agenda_ocupacao_google_do_profissional($1, $2, $3, $4)";
+  const args = [GOV_ORG, PROFISSIONAL_EXTERNO, ...JANELA];
+
+  it("atendente vê a ocupação mesmo sem acesso direto à conexão", async () => {
+    const direto = await como(usuario(GOV_AGENT_B), "select id from public.calendar_connection_calendars where connection_id = $1", [CONEXAO_DO_GERENTE]);
+    expect(direto.rowCount).toBe(0);
+    const gerente = await como(usuario(GOV_MANAGER), sql, args);
+    const atendente = await como(usuario(GOV_AGENT_B), sql, args);
+    expect(gerente.rowCount).toBe(1);
+    expect(atendente.rows).toEqual(gerente.rows);
+    expect(JSON.stringify(atendente.rows)).not.toContain(TITULO_SIGILOSO);
+  });
+
+  it("não atravessa tenants nem permite chamada anônima", async () => {
+    expect((await como(usuario(USUARIO_DA_VIZINHA), sql, args)).rowCount).toBe(0);
+    await expect(como({ tipo: "anon" }, sql, args)).rejects.toMatchObject({ code: "42501" });
+    expect((await como({ tipo: "service_role" }, sql, args)).rowCount).toBe(1);
+  });
+});
 
 describe("a premissa: a RLS da conexão esconde o Google do dono de um atendente", () => {
   it("CONTROLE: pela junção direta o dono lê 1 e o atendente lê 0", async () => {
@@ -176,10 +207,24 @@ describe("fn_agenda_ocupacao_google_do_dono", () => {
     });
   });
 
-  it("devolve ocupação, nunca conteúdo: cinco colunas, e o título não aparece", async () => {
+  it("devolve ocupação, nunca conteúdo: oito colunas, e o título não aparece", async () => {
     const r = await como(usuario(GOV_AGENT_B), OCUPACAO, [GOV_ORG, GOV_AGENT_A, ...JANELA]);
-    expect(r.fields.map((f) => f.name)).toEqual(["starts_at", "ends_at", "transparency", "status", "connection_status"]);
+    expect(r.fields.map((f) => f.name)).toEqual([
+      "starts_at",
+      "ends_at",
+      "transparency",
+      "status",
+      "connection_status",
+      "connection_id",
+      "connection_provider",
+      "connection_last_sync_at",
+    ]);
+    expect(r.rows[0].connection_id).toBe(CONEXAO_DO_DONO);
+    expect(r.rows[0].connection_provider).toBe("google_calendar");
+    expect(r.rows[0].connection_last_sync_at).not.toBeNull();
     expect(JSON.stringify(r.rows)).not.toContain("Cirurgia");
+    expect(JSON.stringify(r.rows)).not.toContain(TITULO_SIGILOSO);
+    expect(JSON.stringify(r.rows)).not.toContain("@invariant.test");
   });
 
   it("service_role (a ferramenta MCP, sem JWT) continua lendo", async () => {

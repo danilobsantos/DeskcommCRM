@@ -11,8 +11,7 @@
  *
  * 2. O ramo `ownerProviderId` de `horariosLivresDaOrg` LÊ a jornada de
  *    `providers.schedule` (não `attendant_availability`), filtra exceções e
- *    compromissos por `provider_id`, e PULA o Google — que só existe para
- *    usuários. Esquecer qualquer um dos três faz a IA oferecer horário errado.
+ *    compromissos por `provider_id`, e pula o Google quando sua sub-flag está desligada.
  */
 import { describe, expect, it } from "vitest";
 
@@ -73,8 +72,9 @@ function mockSupabase(config: Record<string, unknown>) {
 }
 
 describe("horariosLivresDaOrg com ownerProviderId", () => {
-  it("lê a jornada de providers e NÃO consulta o Google (só usuário tem Google)", async () => {
+  it("lê a jornada de providers e não consulta o Google com a sub-flag desligada", async () => {
     const supabase = mockSupabase({
+      organizations: { settings: { scheduling: { providers_enabled: true } } },
       calendar_event_types: {
         id: "tipo-1",
         name: "Consulta",
@@ -113,8 +113,7 @@ describe("horariosLivresDaOrg com ownerProviderId", () => {
       expect(horasLocais).toContain("09:00");
       expect(horasLocais).toContain("09:30");
     }
-    // Google NÃO é consultado para provider — sem `calendar_connections`/
-    // `calendar_external_events` na lista de tabelas tocadas.
+    // Google não é consultado sem a sub-flag.
     const tocadas = (supabase as unknown as { _tabelasConsultadas: string[] })._tabelasConsultadas;
     expect(tocadas).not.toContain("calendar_connections");
     expect(tocadas).not.toContain("calendar_external_events");
@@ -124,6 +123,7 @@ describe("horariosLivresDaOrg com ownerProviderId", () => {
 
   it("recusa quando o provider não existe (sem_responsavel)", async () => {
     const supabase = mockSupabase({
+      organizations: { settings: { scheduling: { providers_enabled: true } } },
       calendar_event_types: {
         id: "tipo-1",
         name: "Consulta",
@@ -146,6 +146,21 @@ describe("horariosLivresDaOrg com ownerProviderId", () => {
     );
     expect(r.ok).toBe(false);
     if (!r.ok) expect(r.codigo).toBe("sem_responsavel");
+  });
+
+  it("não consulta o profissional quando a organização desligou a agenda de externos", async () => {
+    const supabase = mockSupabase({
+      organizations: { settings: { scheduling: { providers_enabled: false } } },
+      calendar_event_types: { id: "tipo-1", name: "Consulta", is_active: true },
+      providers: { active: true },
+    });
+    const de = new Date("2026-03-09T00:00:00Z");
+    const r = await horariosLivresDaOrg(supabase as never, "org-1", {
+      eventTypeSlug: "consulta", ownerProviderId: "prov-1", de,
+      ate: new Date("2026-03-10T00:00:00Z"), agora: de,
+    });
+    expect(r).toMatchObject({ ok: false, codigo: "profissionais_desativados" });
+    expect(supabase._tabelasConsultadas).not.toContain("providers");
   });
 });
 // ── nav gated pela flag ──────────────────────────────────────────────
@@ -172,7 +187,7 @@ describe("sidebarGroups + providersRequired", () => {
 // o flag), então o filtro é opt-in, não mudança de default.
 describe("listaProfissionais", () => {
   /** Mock que GRAVA os filtros `.eq()` — o mock da seção acima não grava. */
-  function mockComFiltros(linhas: Record<string, unknown>[]) {
+  function mockComFiltros(linhas: Record<string, unknown>[], habilitado = true) {
     const filtros: Array<[string, unknown]> = [];
     const eu: Record<string, unknown> = {};
     eu.select = () => eu;
@@ -181,7 +196,16 @@ describe("listaProfissionais", () => {
       return eu;
     };
     eu.order = async () => ({ data: linhas, error: null });
-    return { supabase: { from: () => eu }, filtros };
+    return {
+      supabase: {
+        from: (tabela: string) => (
+          tabela === "organizations"
+            ? mockSupabase({ organizations: { settings: { scheduling: { providers_enabled: habilitado } } } }).from(tabela)
+            : eu
+        ),
+      },
+      filtros,
+    };
   }
 
   it("sem opts devolve todos, com o flag ativo/inativo", async () => {
@@ -206,6 +230,15 @@ describe("listaProfissionais", () => {
       { id: "a", nome: "Dra. Ana", especialidades: ["clínico"], ativo: true },
     ]);
     expect(r.some((p) => !p.ativo)).toBe(false);
+  });
+
+  it("não lista profissionais de uma organização que desligou a agenda de externos", async () => {
+    const { supabase, filtros } = mockComFiltros(
+      [{ id: "a", name: "Dra. Ana", specialties: [], active: true }],
+      false,
+    );
+    expect(await listaProfissionais(supabase as never, "org-1", { apenasAtivos: true })).toEqual([]);
+    expect(filtros).toEqual([]);
   });
 });
 

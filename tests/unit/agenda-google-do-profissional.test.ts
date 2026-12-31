@@ -8,11 +8,8 @@
  *    `providers_enabled`. Default errado = leitura do Google vazando para
  *    tenants que nunca ligaram o módulo.
  *
- * 2. Sem vínculo (`calendar_connection_calendars.provider_id`), a coleta volta
- *    vazia sem chamar RPC nenhum — exatamente o comportamento de antes da 9013.
- *    É o que mantém o teste-irmão
- *    (`agenda-profissionais-externos.test.ts`, "NÃO consulta o Google") verde
- *    sem ser tocado.
+ * 2. Sem vínculo, a RPC devolve a lista vazia. A sessão não precisa ler o
+ *    vínculo para pedir a ocupação, como já acontece na agenda dos usuários.
  *
  * 3. Com vínculo + sub-flag ON, o evento do Google ocupa o horário: a IA e a
  *    tela deixam de oferecer o slot que o dentista já tem tomado lá fora.
@@ -118,11 +115,11 @@ describe("horariosLivresDaOrg com vínculo Google do profissional", () => {
   const de = new Date("2026-03-09T00:00:00Z"); // segunda (dow 1)
   const ate = new Date("2026-03-10T00:00:00Z");
 
-  it("sem vínculo: não chama RPC e oferece os dois slots (comportamento da 9003)", async () => {
+  it("com flags ligadas mas sem vínculo, a RPC vazia mantém os dois horários livres", async () => {
     const supabase = mockSupabase({
       calendar_event_types: TIPO,
       providers: JORNADA_SEG_9_AS_10,
-      organizations: { settings: { scheduling: { providers_enabled: true } } },
+      organizations: { settings: { scheduling: { providers_enabled: true, providers_google_enabled: true } } },
     });
     const r = await horariosLivresDaOrg(supabase as never, "org-1", {
       eventTypeSlug: "consulta",
@@ -135,17 +132,14 @@ describe("horariosLivresDaOrg com vínculo Google do profissional", () => {
     if (r.ok) {
       expect(horasEmSP(r.slots)).toEqual(["09:00", "09:30"]);
     }
-    expect(
-      (supabase as unknown as { _rpcChamadas: string[] })._rpcChamadas,
-    ).toEqual([]);
+    expect(supabase._rpcChamadas).toEqual(["fn_agenda_ocupacao_google_do_profissional"]);
   });
 
-  it("com vínculo + sub-flag ON: o evento do Google ocupa o slot das 09:00", async () => {
+  it("a ocupação bloqueia o slot mesmo para a sessão que não lê o vínculo", async () => {
     const supabase = mockSupabase(
       {
         calendar_event_types: TIPO,
         providers: JORNADA_SEG_9_AS_10,
-        calendar_connection_calendars: { connection_id: "conn-1" },
         organizations: {
           settings: { scheduling: { providers_enabled: true, providers_google_enabled: true } },
         },
@@ -172,9 +166,8 @@ describe("horariosLivresDaOrg com vínculo Google do profissional", () => {
       // 09:00 cruza o evento externo; 09:30 encosta no fim (não ocupa).
       expect(horasEmSP(r.slots)).toEqual(["09:30"]);
     }
-    expect(
-      (supabase as unknown as { _rpcChamadas: string[] })._rpcChamadas,
-    ).toContain("fn_agenda_ocupacao_google_do_profissional");
+    expect(supabase._rpcChamadas).toContain("fn_agenda_ocupacao_google_do_profissional");
+    expect(supabase._tabelasConsultadas).not.toContain("calendar_connection_calendars");
   });
 
   it("com vínculo + sub-flag OFF: ignora o Google (desligar pausa, não apaga)", async () => {
@@ -211,5 +204,18 @@ describe("horariosLivresDaOrg com vínculo Google do profissional", () => {
     expect(
       (supabase as unknown as { _rpcChamadas: string[] })._rpcChamadas,
     ).toEqual([]);
+  });
+
+  it("recusa a consulta quando a leitura da configuração falha", async () => {
+    const supabase = mockSupabase({ calendar_event_types: TIPO, providers: JORNADA_SEG_9_AS_10 });
+    const original = supabase.from;
+    supabase.from = (tabela: string) => tabela === "organizations"
+      ? { select: () => ({ eq: () => ({ maybeSingle: async () => ({ data: null, error: { message: "falha de configuração" } }) }) }) }
+      : original(tabela);
+    const r = await horariosLivresDaOrg(supabase as never, "org-1", {
+      eventTypeSlug: "consulta", ownerProviderId: "prov-1", de, ate, agora: de,
+    });
+    expect(r).toMatchObject({ ok: false, codigo: "erro_interno", motivoParaOperador: "falha de configuração" });
+    expect(supabase._rpcChamadas).not.toContain("fn_agenda_ocupacao_google_do_profissional");
   });
 });

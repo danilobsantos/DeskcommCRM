@@ -1,6 +1,6 @@
 import { createAdminClient } from "@/lib/supabase/admin";
 import { requirePlatformAdmin } from "@/lib/auth/requirePlatformAdmin";
-import { googleDeProfissionaisHabilitado, providersHabilitados } from "@/lib/agenda/providers";
+import { settingsDeAgendamento } from "@/lib/agenda/providers";
 import { FuncionalidadesClient } from "./_client";
 
 interface FuncionalidadesPageProps {
@@ -18,14 +18,13 @@ export default async function FuncionalidadesPage({ params }: FuncionalidadesPag
     .eq("id", id)
     .maybeSingle();
 
-  const providersEnabled = providersHabilitados(org?.settings ?? null);
-  const providersGoogleEnabled = googleDeProfissionaisHabilitado(org?.settings ?? null);
+  const settings = settingsDeAgendamento(org?.settings);
 
   return (
     <FuncionalidadesClient
       organizationId={id}
-      providersEnabled={providersEnabled}
-      providersGoogleEnabled={providersGoogleEnabled}
+      providersEnabled={settings.providers_enabled}
+      providersGoogleEnabled={settings.providers_google_enabled}
     />
   );
 }

@@ -82,6 +82,23 @@ if [ "$STALE_9003" = "9003_agenda_profissionais_externos" ]; then
   psql "$DB_URL" -c "DELETE FROM supabase_migrations.schema_migrations WHERE version = '20260907120000';" >/dev/null
 fi
 
+# 2c. A 9021 antiga dividia o carimbo 20261021000000 com a 0693 upstream.
+# Libera a 0693 sem carimbar a 9850: o SQL renumerado mudou as policies
+# depois da 9021. A 9850 só recebe carimbo após executar o próprio arquivo.
+STAMP_9021=$(psql "$DB_URL" -t -A -c "SELECT name FROM supabase_migrations.schema_migrations WHERE version = '20261021000000';")
+case "$STAMP_9021" in
+  9021_rls_set_based_inbox)
+    echo "🔧 [db-migrate] Carimbo legado da 9021 detectado — liberando 0693 e 9850..."
+    psql "$DB_URL" -v ON_ERROR_STOP=1 -c "DELETE FROM supabase_migrations.schema_migrations WHERE version = '20261021000000' AND name = '9021_rls_set_based_inbox';" >/dev/null
+    ;;
+  0693_motivo_verificacao_manual|"")
+    ;;
+  *)
+    echo "❌ [db-migrate] Carimbo inesperado em 20261021000000: '$STAMP_9021'. Não vou escolher qual migration já rodou."
+    exit 1
+    ;;
+esac
+
 # 3. Busca lista de versões já aplicadas no banco
 APPLIED=$(psql "$DB_URL" -t -A -c "SELECT version FROM supabase_migrations.schema_migrations;")
 
@@ -100,8 +117,12 @@ for f in $(ls -1 "$MIGRATIONS_DIR"/*.sql 2>/dev/null | sort); do
   name=$(echo "$fname" | sed "s/^${ver}_//" | sed 's/\.sql$//')
   echo "⏳ [db-migrate] Aplicando migration pendente: $fname"
 
-  # Executa a migration com fail-closed em caso de erro
-  if psql "$DB_URL" -v ON_ERROR_STOP=1 -f "$f"; then
+  # Na 0716, uma falha na recriação do índice deve desfazer o DROP.
+  set -- -v ON_ERROR_STOP=1 -f "$f"
+  if [ "$fname" = "20261020230856_0716_agendas_de_servicos.sql" ]; then
+    set -- --single-transaction "$@"
+  fi
+  if psql "$DB_URL" "$@"; then
     psql "$DB_URL" -c "INSERT INTO supabase_migrations.schema_migrations (version, name) VALUES ('$ver', '$name') ON CONFLICT (version) DO NOTHING;" >/dev/null
     echo "✅ [db-migrate] Migration $fname aplicada com sucesso."
     PENDING=$((PENDING + 1))

@@ -23,6 +23,7 @@ import { PERFIS_DO_PAIS, type PerfilDoPais } from "@/lib/legal/perfil-do-pais";
 
 const orgAtiva = vi.hoisted(() => ({ atual: null as { currency?: string | null; country?: string | null } | null }));
 vi.mock("@/hooks/auth/AuthProvider", () => ({
+  useModulosLigados: () => [],
   useActiveOrg: () => orgAtiva.atual,
   // O ContactTagsEditor (renderizado dentro do formulário de negócio desde o
   // #2979) lê o papel da organização por aqui. Sem o export, o mock estoura e
@@ -102,7 +103,7 @@ describe("o valor do negócio usa a moeda certa — e o eco embaixo do campo tam
     // e o dossiê mostram a persistida, e a edição precisa concordar com eles.
     orgAtiva.atual = { currency: "BRL", country: null };
     render(<LeadFieldsForm lead={NEGOCIO} pipelineId={FUNIL} />);
-    expect(screen.getByText(/Valor \(€\)/)).toBeTruthy();
+    expect(screen.getByText(/Valor previsto \(€\)/)).toBeTruthy();
     expect(screen.getByText(/= 249,90/)).toBeTruthy();
     expect(screen.queryByText(/R\$/)).toBeNull();
   });
@@ -124,13 +125,13 @@ describe("o valor do negócio usa a moeda certa — e o eco embaixo do campo tam
   it("negócio sem moeda gravada cai na da organização", () => {
     orgAtiva.atual = { currency: "EUR", country: null };
     render(<LeadFieldsForm lead={{ ...(NEGOCIO as object), currency: null } as never} pipelineId={FUNIL} />);
-    expect(screen.getByText(/Valor \(€\)/)).toBeTruthy();
+    expect(screen.getByText(/Valor previsto \(€\)/)).toBeTruthy();
   });
 
-  it("e quem está em real continua lendo 'Valor (R$)'", () => {
+  it("e quem está em real continua lendo 'Valor previsto (R$)'", () => {
     orgAtiva.atual = { currency: "BRL", country: null };
     render(<LeadFieldsForm lead={{ ...(NEGOCIO as object), currency: "BRL" } as never} pipelineId={FUNIL} />);
-    expect(screen.getByText(/Valor \(R\$\)/)).toBeTruthy();
+    expect(screen.getByText(/Valor previsto \(R\$\)/)).toBeTruthy();
     expect(screen.getByText(/= R\$\s?249,90/)).toBeTruthy();
   });
 
@@ -235,7 +236,7 @@ describe("o documento e o exemplo de telefone seguem o país da organização", 
 describe("a organização ativa leva moeda e país ao cliente", () => {
   it("o embed da membership pede as duas colunas", () => {
     const fonte = readFileSync("lib/auth/server.ts", "utf8");
-    expect(fonte).toMatch(/organizations\(display_name, locale, timezone, currency, country, status, suspended_kind\)/);
+    expect(fonte).toMatch(/organizations!user_organizations_organization_id_fkey\(display_name, locale, timezone, currency, country, status, suspended_kind\)/);
     expect(fonte).toContain("currency: org?.currency ?? null");
     expect(fonte).toContain("country: org?.country ?? null");
   });

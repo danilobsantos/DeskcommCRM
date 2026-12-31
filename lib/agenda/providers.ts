@@ -6,6 +6,7 @@
  * entrada do CRUD de provedor. O cálculo de horários e a coleta continuam em
  * `consulta.ts` / `horarios-livres.ts`, sem segunda implementação.
  */
+import type { SupabaseClient } from "@supabase/supabase-js";
 import { z } from "zod";
 
 import { availabilityScheduleSchema } from "@/lib/schemas/routing";
@@ -34,6 +35,13 @@ export function settingsDeAgendamento(settings: unknown): {
 
 export function providersHabilitados(settings: unknown): boolean {
   return settingsDeAgendamento(settings).providers_enabled;
+}
+
+export async function lerSettingsDaAgenda(
+  supabase: SupabaseClient,
+  organizationId: string,
+): Promise<{ data: { settings: unknown } | null; error: { message: string } | null }> {
+  return supabase.from("organizations").select("settings").eq("id", organizationId).maybeSingle();
 }
 
 /**

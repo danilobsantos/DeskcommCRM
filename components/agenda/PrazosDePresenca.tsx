@@ -144,7 +144,7 @@ export function PrazosDePresenca({ podeEditar }: { podeEditar: boolean }) {
             </div>
           ) : null}
           {mutation.isSuccess && !draft ? (
-            <p role="status" className="text-xs font-medium text-success">
+            <p role="status" className="text-xs font-medium text-success-fg">
               {t("Prazos salvos.")}
             </p>
           ) : null}

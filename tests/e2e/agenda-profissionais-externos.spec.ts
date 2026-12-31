@@ -6,8 +6,9 @@ import * as path from "node:path";
 import { createClient } from "@supabase/supabase-js";
 
 import { credenciaisSupabaseDeTeste } from "../../scripts/lib/env-de-teste";
-import { test, expect, esperarARevelacao } from "./helpers/test";
+import { test, expect, esperarARevelacao, esperarARevelacaoNasCargas } from "./helpers/test";
 import { lerCreds } from "./helpers/login-admin";
+import { irParaOMesDoPainel, mesDaChave } from "./helpers/agenda-mes-com-vaga";
 
 /**
  * PROFISSIONAIS EXTERNOS — editar, fechar dia e sumir da lista da IA.
@@ -287,6 +288,7 @@ test("profissional externo: excluir barra com futura e passa sem ela", async ({ 
   const slots = await page.request.get(
     `/api/v1/agenda/horarios-livres?event_type_id=${tipoId}&provider_id=${providerId}&de=${dia}T00:00:00-03:00&ate=${dia}T23:59:59-03:00`,
   );
+  expect(slots.ok(), await slots.text()).toBe(true);
   const corpoSlots = (await slots.json()) as { data?: { slots?: Array<{ inicio: string }> } };
   const primeiro = corpoSlots.data?.slots?.[0]?.inicio;
   if (!primeiro) throw new Error(`sem slot livre em ${dia} para semear a futura`);
@@ -320,7 +322,7 @@ test("profissional externo: excluir barra com futura e passa sem ela", async ({ 
   await expect(cartao).toBeHidden({ timeout: 20_000 });
 });
 
-test("profissional externo: vínculo Google mostra selo e bloqueia os horários", async ({ page }) => {
+test("profissional externo: vínculo Google mostra selo e bloqueia os horários", async ({ page, browser }) => {
   // Só a via de LEITURA é exercitada: conexão, calendário, vínculo e evento
   // entram por service_role (sem OAuth de verdade), e a prova é o que a
   // secretária vê — selo no card + zero slots — pela mesma rota da tela e da IA.
@@ -388,6 +390,28 @@ test("profissional externo: vínculo Google mostra selo e bloqueia os horários"
     expect(r.ok(), `horarios-livres respondeu ${r.status()}`).toBe(true);
     const corpo = (await r.json()) as { data?: { slots?: unknown[] } };
     expect(corpo.data?.slots ?? null, "o Google tomado não bloqueou a grade do dentista").toEqual([]);
+
+    // O atendente não é dono da conexão e a RLS esconde o catálogo dela. A
+    // ocupação ainda precisa chegar pela função que expõe só intervalos.
+    const atendente = creds.users.agent;
+    if (!atendente) throw new Error(".e2e-creds.json sem o usuário `agent`");
+    const contexto = await browser.newContext({ baseURL: new URL(page.url()).origin, locale: "pt-BR" });
+    contexto.on("page", esperarARevelacaoNasCargas);
+    try {
+      const paginaAtendente = await contexto.newPage();
+      await paginaAtendente.goto("/login");
+      await paginaAtendente.getByLabel(/e-?mail/i).fill(atendente.email);
+      await paginaAtendente.getByLabel(/senha/i).fill(creds.password);
+      await paginaAtendente.getByRole("button", { name: "Entrar", exact: true }).click();
+      await paginaAtendente.waitForURL(/\/app(\/|$)/, { timeout: 20_000 });
+      const resposta = await paginaAtendente.request.get(
+        `/api/v1/agenda/horarios-livres?event_type_id=${tipoId}&provider_id=${providerId}&de=${dia}T00:00:00-03:00&ate=${dia}T23:59:59-03:00`,
+      );
+      expect(resposta.ok(), `horarios-livres do atendente respondeu ${resposta.status()}`).toBe(true);
+      expect(((await resposta.json()) as { data: { slots: unknown[] } }).data.slots).toEqual([]);
+    } finally {
+      await contexto.close();
+    }
   } finally {
     // Limpeza na ordem reversa da FK (evento → calendário → conexão). O
     // profissional sai pelo `semear()` da próxima rodada.
@@ -395,4 +419,78 @@ test("profissional externo: vínculo Google mostra selo e bloqueia os horários"
     await admin.from("calendar_connection_calendars").delete().eq("connection_id", conexaoId);
     await admin.from("calendar_connections").delete().eq("id", conexaoId);
   }
+});
+
+test("o Quadro consulta e marca na agenda da linha do profissional externo", async ({ page }, info) => {
+  test.setTimeout(120_000);
+  const { orgId, providerId, tipoId, dia } = await semear();
+  const creds = JSON.parse(fs.readFileSync(CREDS_PATH, "utf8")) as Creds;
+  const usuario = creds.users.manager;
+  if (!usuario) throw new Error(".e2e-creds.json sem o usuário `manager`");
+  await page.goto("/login");
+  await page.getByLabel(/e-?mail/i).fill(usuario.email);
+  await page.getByLabel(/senha/i).fill(creds.password);
+  await page.getByRole("button", { name: "Entrar", exact: true }).click();
+  await page.waitForURL(/\/app(\/|$)/, { timeout: 20_000 });
+  await page.goto(`/app/agenda?tipo=${tipoId}`);
+  await page.getByTestId("visao-quadro").click();
+  const quadro = page.getByTestId("quadro-por-profissional");
+  await expect(quadro).toBeVisible();
+  for (let i = 0; i < 7; i++) {
+    if ((await quadro.getAttribute("data-dia")) === dia) break;
+    await page.getByTestId("periodo-seguinte").click();
+  }
+  await expect(quadro).toHaveAttribute("data-dia", dia);
+  const linha = page.getByTestId(`linha-profissional-${providerId}`);
+  const vaga = linha.locator('button[data-livre="true"]').first();
+  await expect(vaga).toBeEnabled({ timeout: 20_000 });
+  await linha.screenshot({ path: info.outputPath("quadro-do-profissional.png") });
+  await vaga.click();
+  await expect(page.getByTestId("painel-de-marcacao")).toContainText(NOME_INICIAL);
+  const post = page.waitForResponse(
+    (r) => new URL(r.url()).pathname === "/api/v1/agenda/agendamentos" && r.request().method() === "POST",
+  );
+  await page.getByTestId("confirmar-marcacao").click();
+  const resposta = await post;
+  expect(resposta.status(), await resposta.text()).toBe(201);
+  const criado = (await resposta.json()).data as { id: string };
+  const sup = credenciaisSupabaseDeTeste();
+  const admin = createClient(sup.url, sup.serviceRole, { auth: { persistSession: false } });
+  const compromisso = await admin.from("calendar_appointments").select("provider_id,owner_user_id,starts_at")
+    .eq("organization_id", orgId).eq("id", criado.id).single();
+  expect(compromisso.error).toBeNull();
+  expect(compromisso.data).toMatchObject({ provider_id: providerId, owner_user_id: null });
+
+  await page.getByTestId("ver-na-agenda").click();
+  // Sem o cache da marcação anterior, a requisição prova a agenda escolhida na remarcação.
+  await page.reload();
+  const remarcar = page.getByTestId(`remarcar-${criado.id}`);
+  await expect(remarcar).toBeVisible({ timeout: 20_000 });
+  const consulta = page.waitForResponse((r) => {
+    const url = new URL(r.url());
+    return url.pathname === "/api/v1/agenda/horarios-livres"
+      && url.searchParams.get("provider_id") === providerId;
+  });
+  await remarcar.click();
+  const horarios = await consulta;
+  expect(horarios.ok(), await horarios.text()).toBe(true);
+  expect(new URL(horarios.url()).searchParams.has("owner_user_id")).toBe(false);
+  await expect(page.getByTestId("painel-de-marcacao")).toContainText(NOME_INICIAL);
+  await page.screenshot({ path: info.outputPath("remarcacao-do-profissional.png") });
+  await irParaOMesDoPainel(page, mesDaChave(dia));
+  await page.getByTestId(`dia-${dia}`).click();
+  const outroHorario = page.locator('[data-testid^="horario-"]').first();
+  await expect(outroHorario).toBeVisible();
+  await outroHorario.click();
+  const patch = page.waitForResponse(
+    (r) => new URL(r.url()).pathname === "/api/v1/agenda/agendamentos" && r.request().method() === "PATCH",
+  );
+  await page.getByTestId("confirmar-marcacao").click();
+  const remarcado = await patch;
+  expect(remarcado.status(), await remarcado.text()).toBe(200);
+  const depois = await admin.from("calendar_appointments").select("provider_id,owner_user_id,starts_at")
+    .eq("organization_id", orgId).eq("id", criado.id).single();
+  expect(depois.error).toBeNull();
+  expect(depois.data).toMatchObject({ provider_id: providerId, owner_user_id: null });
+  expect(depois.data?.starts_at).not.toBe(compromisso.data?.starts_at);
 });

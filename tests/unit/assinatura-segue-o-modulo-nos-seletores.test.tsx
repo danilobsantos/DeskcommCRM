@@ -10,6 +10,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
+import type * as ModuloDeAuth from "@/hooks/auth/AuthProvider";
 import "@testing-library/jest-dom/vitest";
 
 window.HTMLElement.prototype.scrollIntoView = vi.fn();
@@ -21,6 +22,10 @@ vi.mock("next/navigation", () => ({
   useRouter: () => ({ push: vi.fn(), refresh: vi.fn(), replace: vi.fn() }),
   usePathname: () => "/app/ai/agents/new",
   useSearchParams: () => new URLSearchParams(),
+}));
+vi.mock("@/hooks/auth/AuthProvider", async (original) => ({
+  ...(await original<typeof ModuloDeAuth>()),
+  useAuth: () => ({ user: { is_platform_admin: false }, activeOrg: { role: "admin" } }),
 }));
 vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn(), message: vi.fn() } }));
 vi.mock("@/app/actions/onboarding/chaveDaIa", () => ({ salvarChaveDaIa: vi.fn() }));
@@ -34,6 +39,8 @@ const COM_ELA: readonly string[] = IDS_DE_PROVEDOR;
 const SEM_ELA: readonly string[] = IDS_DE_PROVEDOR.filter((id) => id !== PROVEDOR_POR_ASSINATURA);
 
 async function opcoesDoEditor(provedoresOferecidos?: readonly string[]) {
+  // O clique em "Abrir configurações avançadas" fica guardado no navegador; cada caso começa do zero.
+  window.localStorage.removeItem("agente-configuracao-avancada");
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const { container } = render(
     <QueryClientProvider client={qc}>
@@ -46,6 +53,8 @@ async function opcoesDoEditor(provedoresOferecidos?: readonly string[]) {
     </QueryClientProvider>,
   );
   const user = userEvent.setup();
+  // Agente novo abre no modo simples (doc 434): o campo medido aqui é do avançado.
+  await user.click(screen.getAllByRole("button", { name: "Abrir configurações avançadas" })[0]!);
   await user.click(container.querySelector("#provider") as HTMLElement);
   const lista = await screen.findByRole("listbox");
   return within(lista)
@@ -53,14 +62,17 @@ async function opcoesDoEditor(provedoresOferecidos?: readonly string[]) {
     .map((o) => o.textContent);
 }
 
-function opcoesDoOnboarding() {
+function selectDoOnboarding(provedor = "anthropic") {
   const { container } = render(
     <InteligenciaDele
-      inicial={{ origem: "nenhuma", provedor: "anthropic", rotulo: "Anthropic (Claude)", final: null }}
+      inicial={{ origem: "nenhuma", provedor, rotulo: "Anthropic (Claude)", final: null }}
     />,
   );
-  const select = container.querySelector("#provedor_da_ia") as HTMLSelectElement;
-  return Array.from(select.options).map((o) => o.textContent);
+  return container.querySelector("#provedor_da_ia") as HTMLSelectElement;
+}
+
+function opcoesDoOnboarding(provedor = "anthropic") {
+  return Array.from(selectDoOnboarding(provedor).options).map((o) => o.textContent);
 }
 
 describe("editor do agente", () => {
@@ -92,5 +104,14 @@ describe("onboarding — o cérebro dele", () => {
     const opcoes = opcoesDoOnboarding();
     expect(opcoes).not.toContain(ROTULO);
     expect(opcoes).toContain("Anthropic (Claude)");
+  });
+
+  // #5910: a assinatura não se oferece aqui, mas o valor JÁ GRAVADO não pode
+  // sumir — o `<select>` sem item casando abria em branco, e era o mesmo vazio
+  // que a issue relatou no painel de Provedores.
+  it("com a assinatura já gravada, ela aparece pelo nome e continua selecionada", () => {
+    const select = selectDoOnboarding(PROVEDOR_POR_ASSINATURA);
+    expect(select.value).toBe(PROVEDOR_POR_ASSINATURA);
+    expect(Array.from(select.options).map((o) => o.textContent)).toContain(ROTULO);
   });
 });

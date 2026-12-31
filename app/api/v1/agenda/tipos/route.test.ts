@@ -30,6 +30,8 @@ import { DEFAULT_CHANNEL_PROVIDER, CHANNEL_PROVIDER_WACALLS } from "@/lib/channe
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
+import { createClient } from "@supabase/supabase-js";
+import { candidatosDoServico } from "@/lib/agenda/servicos/regras";
 
 import { fail } from "@/lib/api/wrappers";
 import { requireRole } from "@/lib/auth/require-role";
@@ -79,7 +81,11 @@ interface Escrita {
   filtros: Record<string, unknown>;
 }
 
-function makeAdmin(linhas: Linha[], canais: Array<Record<string, unknown>> = []) {
+function makeAdmin(
+  linhas: Linha[],
+  canais: Array<Record<string, unknown>> = [],
+  modelos: Array<Record<string, unknown>> = [],
+) {
   const escritas: Escrita[] = [];
 
   function builder() {
@@ -144,6 +150,15 @@ function makeAdmin(linhas: Linha[], canais: Array<Record<string, unknown>> = [])
         };
         return c;
       }
+      if (tabela === "meta_templates") {
+        const filtros: Record<string, unknown> = {};
+        const c = {
+          select: () => c,
+          eq(k: string, v: unknown) { filtros[k] = v; return c; },
+          maybeSingle: async () => ({ data: modelos.find((r) => Object.entries(filtros).every(([k,v]) => r[k] === v)) ?? null, error: null }),
+        };
+        return c;
+      }
       expect(tabela, "a rota mexeu em outra tabela").toBe("calendar_event_types");
       return builder();
     },
@@ -179,6 +194,83 @@ async function corpoDeErro(res: Response) {
 
 beforeEach(() => {
   vi.clearAllMocks();
+});
+
+describe("appointment type slot interval", () => {
+  const novoTipo = { name: "Consultation", category: "consulta", duration_minutes: 60, location_kind: "in_person" };
+
+  it.each([5, 1440, null])("persists a creation interval of %s", async (intervalo) => {
+    authOk();
+    const db = makeAdmin([]);
+    const { POST } = await import("./route");
+
+    const res = await POST(req("POST", { ...novoTipo, slot_interval_minutes: intervalo }));
+
+    expect(res.status).toBe(201);
+    expect(db.escritas[0]?.campos).toHaveProperty("slot_interval_minutes", intervalo);
+  });
+
+  it("keeps an omitted interval, then updates and clears it in the availability calculation", async () => {
+    authOk();
+    const tipo = linha({ id: TIPO_DA_ORG, organization_id: ORG, duration_minutes: 60, slot_interval_minutes: 720 });
+    const db = makeAdmin([tipo]);
+    const { PATCH } = await import("./route");
+    const horarios = () => candidatosDoServico({
+      booking_mode: "individual",
+      service_capacity: null,
+      service_timezone: "UTC",
+      duration_minutes: Number(tipo.duration_minutes),
+      slot_interval_minutes: tipo.slot_interval_minutes as number | null,
+    }, [{ on_date: "2026-12-28", timing_kind: "window", start_minute: 540, end_minute: 780, capacity_rule: "inherit" }],
+    new Date("2026-12-28T09:00:00Z"), new Date("2026-12-28T13:00:00Z")).map((slot) => slot.starts_at.slice(11, 16));
+
+    expect((await PATCH(req("PATCH", { id: tipo.id, duration_minutes: 60 }))).status).toBe(200);
+    expect(db.escritas[0]?.campos).not.toHaveProperty("slot_interval_minutes");
+    expect(horarios()).toEqual(["09:00"]);
+    expect((await PATCH(req("PATCH", { id: tipo.id, slot_interval_minutes: 30 }))).status).toBe(200);
+    expect(horarios()).toEqual(["09:00", "09:30", "10:00", "10:30", "11:00", "11:30", "12:00"]);
+    expect((await PATCH(req("PATCH", { id: tipo.id, slot_interval_minutes: null }))).status).toBe(200);
+    expect(horarios()).toEqual(["09:00", "10:00", "11:00", "12:00"]);
+  });
+
+  it.each([4, 1441, 7.5, "30"])("rejects an invalid interval of %s without writing", async (intervalo) => {
+    authOk();
+    const db = makeAdmin([linha({ id: TIPO_DA_ORG, organization_id: ORG })]);
+    const { POST, PATCH } = await import("./route");
+
+    expect((await POST(req("POST", { ...novoTipo, slot_interval_minutes: intervalo }))).status).toBe(422);
+    expect((await PATCH(req("PATCH", { id: TIPO_DA_ORG, duration_minutes: 60, slot_interval_minutes: intervalo }))).status).toBe(422);
+    expect(db.escritas).toEqual([]);
+  });
+
+  it("reads saved and cleared intervals through the actual type projection", async () => {
+    authOk();
+    const real = await vi.importActual<{ listaTiposDeAtendimento: typeof listaTiposDeAtendimento }>("@/lib/agenda/consulta");
+    vi.mocked(listaTiposDeAtendimento).mockImplementationOnce(real.listaTiposDeAtendimento);
+    const linhas = [
+      linha({ id: TIPO_DA_ORG, organization_id: ORG, ...novoTipo, slot_interval_minutes: 720 }),
+      linha({ id: TIPO_DA_OUTRA, organization_id: ORG, ...novoTipo, slot_interval_minutes: null }),
+    ];
+    const admin = createClient("https://agenda.example.invalid", "test-key", {
+      auth: { autoRefreshToken: false, persistSession: false },
+      global: { fetch: async (input) => {
+        const url = new URL(String(input));
+        if (!url.pathname.endsWith("/calendar_event_types")) return Response.json([]);
+        const colunas = new Set(url.searchParams.get("select")?.split(","));
+        return Response.json(linhas.map((l) => Object.fromEntries(Object.entries(l).filter(([k]) => colunas.has(k)))));
+      } },
+    });
+    vi.mocked(createAdminClient).mockReturnValue(admin as ReturnType<typeof createAdminClient>);
+    const { GET } = await import("./route");
+
+    const res = await GET(new NextRequest("http://localhost/api/v1/agenda/tipos"));
+
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ data: [
+      { id: TIPO_DA_ORG, slot_interval_minutes: 720 },
+      { id: TIPO_DA_OUTRA, slot_interval_minutes: null },
+    ] });
+  });
 });
 
 describe("POST /api/v1/agenda/tipos — o lembrete no nascimento do tipo", () => {
@@ -288,6 +380,32 @@ describe("PATCH /api/v1/agenda/tipos — ligar e desligar depois", () => {
     expect(db.escritas.at(-1)?.campos).toMatchObject({ reminder_body: null });
   });
 
+  it("grava a mensagem do Meet por tipo, e string em branco volta ao padrão", async () => {
+    // #5062: o texto da entrega do link sai do tipo. Antes deste campo, a rota
+    // descartava a chave em silêncio e a tela dizia "Tipo alterado." sem ter
+    // gravado nada — o mesmo defeito que o `is_active` já teve aqui.
+    authOk();
+    const linhas = [linha({ id: TIPO_DA_ORG, organization_id: ORG })];
+    const db = makeAdmin(linhas);
+    const { PATCH } = await import("./route");
+
+    const gravou = await PATCH(
+      req("PATCH", {
+        id: TIPO_DA_ORG,
+        meeting_delivery_body: "  Seu diagnóstico é {{data}} às {{hora}}.  ",
+        meeting_rescheduled_body: "Mudou para {{data}} às {{hora}}.",
+      }),
+    );
+    expect(gravou.status).toBe(200);
+    expect(linhas[0]?.meeting_delivery_body).toBe("Seu diagnóstico é {{data}} às {{hora}}.");
+    expect(linhas[0]?.meeting_rescheduled_body).toBe("Mudou para {{data}} às {{hora}}.");
+
+    const limpou = await PATCH(req("PATCH", { id: TIPO_DA_ORG, meeting_delivery_body: "   " }));
+    expect(limpou.status).toBe(200);
+    expect(linhas[0]?.meeting_delivery_body).toBeNull();
+    expect(db.escritas.at(-1)?.campos).toMatchObject({ meeting_delivery_body: null });
+  });
+
   it("recusa texto maior que 1000 caracteres sem escrever", async () => {
     authOk();
     const linhas = [linha({ id: TIPO_DA_ORG, organization_id: ORG })];
@@ -327,6 +445,36 @@ describe("PATCH /api/v1/agenda/tipos — ligar e desligar depois", () => {
       reminder_extra_offsets_minutes: extras,
       reminder_bodies: { "180": "Falta pouco", "60": "Tô chegando" },
     });
+  });
+
+  it("grava quais degraus saem SEM o link (#5154)", async () => {
+    authOk();
+    const linhas = [linha({ id: TIPO_DA_ORG, organization_id: ORG })];
+    const db = makeAdmin(linhas);
+    const { PATCH } = await import("./route");
+
+    const res = await PATCH(
+      req("PATCH", {
+        id: TIPO_DA_ORG,
+        reminder_enabled: true,
+        reminder_minutes_before: 1440,
+        reminder_extra_offsets_minutes: [60],
+        reminder_sem_link_offsets_minutes: [60],
+      }),
+    );
+
+    expect(res.status).toBe(200);
+    expect(linhas[0]?.reminder_sem_link_offsets_minutes).toEqual([60]);
+    expect(db.escritas.at(-1)?.campos).toMatchObject({
+      reminder_sem_link_offsets_minutes: [60],
+    });
+
+    // Desmarcar tudo volta ao padrão: lista vazia, todos levam o link.
+    const limpou = await PATCH(
+      req("PATCH", { id: TIPO_DA_ORG, reminder_sem_link_offsets_minutes: [] }),
+    );
+    expect(limpou.status).toBe(200);
+    expect(linhas[0]?.reminder_sem_link_offsets_minutes).toEqual([]);
   });
 
   it("recusa o 21º extra — teto de segurança, não de produto", async () => {
@@ -456,6 +604,7 @@ describe("GET /api/v1/agenda/tipos", () => {
           descricao: null,
           categoria: "consulta",
           duracaoMin: 30,
+          intervaloMin: null,
           localKind: "in_person",
           localDetalhes: null,
           precisaConfirmacao: false,
@@ -466,11 +615,14 @@ describe("GET /api/v1/agenda/tipos", () => {
           antecedenciaMinimaMin: 120,
           janelaDeAgendamentoDias: 60,
           lembreteLigado: true,
+          levarDadosDoNegocio: true,
           lembreteAntecedenciaMin: 180,
           lembreteDegrausExtras: [],
+          lembreteDegrausSemLink: [180],
           lembreteMensagem: "Oi {{nome}}, te espero {{dia}} às {{hora}}.",
           lembreteMensagens: {},
           precoPadraoCents: null,
+          professionals: [],
         },
       ],
     });
@@ -485,15 +637,109 @@ describe("GET /api/v1/agenda/tipos", () => {
         reminder_minutes_before: number;
         reminder_body: string | null;
         reminder_bodies: Record<string, string>;
+        reminder_sem_link_offsets_minutes: number[];
+        levar_dados_do_negocio: boolean;
       }>;
     };
     expect(corpo.data[0]?.reminder_enabled).toBe(true);
+    expect(corpo.data[0]?.levar_dados_do_negocio).toBe(true);
     expect(corpo.data[0]?.reminder_minutes_before).toBe(180);
     expect(corpo.data[0]?.reminder_body).toBe("Oi {{nome}}, te espero {{dia}} às {{hora}}.");
     expect(corpo.data[0]?.reminder_bodies).toEqual({});
+    expect(corpo.data[0]?.reminder_sem_link_offsets_minutes).toEqual([180]);
+  });
+
+  /**
+   * QUEM ATENDE O TIPO (#5291). A visão Quadro da agenda desenha uma linha por
+   * pessoa e, sem esta lista no wire, só sabia desenhar os membros da
+   * ORGANIZAÇÃO inteira — vendedor, gerente e administrador nas linhas de quem
+   * atende serviço. A lista mora em `calendar_service_professionals`; o que se
+   * prende aqui é que ela ATRAVESSA a projeção da rota, porque campo que o
+   * coletor lê e a borda esquece é a mesma tela sem como decidir.
+   */
+  it("publica os profissionais habilitados do tipo", async () => {
+    const OUTRO_USUARIO = "88888888-8888-4888-8888-888888888888";
+    authOk();
+    makeAdmin([]);
+    vi.mocked(listaTiposDeAtendimento).mockResolvedValue({
+      ok: true,
+      tipos: [
+        {
+          id: TIPO_DA_ORG,
+          nome: "Consulta",
+          slug: "consulta",
+          descricao: null,
+          categoria: "consulta",
+          duracaoMin: 30,
+          intervaloMin: null,
+          localKind: "in_person",
+          localDetalhes: null,
+          precisaConfirmacao: false,
+          ativo: true,
+          donoPadraoId: USER,
+          bufferAntesMin: 0,
+          bufferDepoisMin: 0,
+          antecedenciaMinimaMin: 120,
+          janelaDeAgendamentoDias: 60,
+          lembreteLigado: false,
+          levarDadosDoNegocio: false,
+          lembreteAntecedenciaMin: 1440,
+          lembreteDegrausExtras: [],
+          lembreteDegrausSemLink: [],
+          lembreteMensagem: null,
+          lembreteMensagens: {},
+          precoPadraoCents: null,
+          professionals: [USER, OUTRO_USUARIO],
+        },
+      ],
+    });
+
+    const { GET } = await import("./route");
+    const res = await GET(new NextRequest("http://localhost/api/v1/agenda/tipos"));
+
+    expect(res.status).toBe(200);
+    const corpo = (await res.json()) as { data: Array<{ professionals?: string[] }> };
+    expect(corpo.data[0]?.professionals).toEqual([USER, OUTRO_USUARIO]);
   });
 });
 
+
+/**
+ * O BLOCO DO NEGÓCIO no evento do Google (#4006, doc 272 = B): desligado de
+ * fábrica, e a tela do tipo é a porta para ligar. O que se prende no POST é a
+ * AUSÊNCIA do campo no INSERT — quem decide o padrão é o default da coluna
+ * (false, migration 9209), não um `.default()` do Zod.
+ */
+describe("levar os dados do negócio ao Google — a chave do tipo", () => {
+  it("sem o campo, o INSERT não o menciona", async () => {
+    authOk();
+    const db = makeAdmin([]);
+    const { POST } = await import("./route");
+    await POST(req("POST", { name: "Reunião", category: "reuniao", duration_minutes: 30, location_kind: "google_meet" }));
+    expect(Object.keys(db.escritas[0]?.campos ?? {})).not.toContain("levar_dados_do_negocio");
+  });
+
+  it("PATCH liga e desliga, e o valor CHEGA à linha", async () => {
+    authOk();
+    const linhas = [linha({ id: TIPO_DA_ORG, organization_id: ORG, levar_dados_do_negocio: false })];
+    makeAdmin(linhas);
+    const { PATCH } = await import("./route");
+    expect((await PATCH(req("PATCH", { id: TIPO_DA_ORG, levar_dados_do_negocio: true }))).status).toBe(200);
+    expect(linhas[0]?.levar_dados_do_negocio).toBe(true);
+    expect((await PATCH(req("PATCH", { id: TIPO_DA_ORG, levar_dados_do_negocio: false }))).status).toBe(200);
+    expect(linhas[0]?.levar_dados_do_negocio).toBe(false);
+  });
+
+  it("recusa valor que não é booleano sem escrever", async () => {
+    authOk();
+    const linhas = [linha({ id: TIPO_DA_ORG, organization_id: ORG, levar_dados_do_negocio: false })];
+    const db = makeAdmin(linhas);
+    const { PATCH } = await import("./route");
+    expect((await PATCH(req("PATCH", { id: TIPO_DA_ORG, levar_dados_do_negocio: "sim" }))).status).toBe(422);
+    expect(db.escritas).toHaveLength(0);
+    expect(linhas[0]?.levar_dados_do_negocio).toBe(false);
+  });
+});
 
 describe("canal do lembrete na API de tipos", () => {
   const CANAL = "77777777-7777-4777-8777-777777777777";
@@ -524,5 +770,85 @@ describe("canal do lembrete na API de tipos", () => {
     const { POST } = await import("./route");
     expect((await POST(req("POST", { name: "Design", category: "procedimento", duration_minutes: 30, location_kind: "in_person", reminder_channel_session_id: CANAL }))).status).toBe(201);
     expect(rows[0]?.reminder_channel_session_id).toBe(CANAL);
+  });
+});
+
+/**
+ * O MODELO DO LEMBRETE FORA DA JANELA (migration 9092). A tela oferece só o que
+ * serve; a rota recusa o resto ANTES de escrever — um modelo que o cron nunca
+ * mandaria, gravado, seria a configuração que existe e não faz nada.
+ */
+describe("modelo do lembrete fora da janela na API de tipos", () => {
+  const CANAL = "77777777-7777-4777-8777-777777777777";
+  const OUTRO_CANAL = "88888888-8888-4888-8888-888888888888";
+  const MODELO = "99999999-9999-4999-8999-999999999999";
+  const modelo = (over: Record<string, unknown> = {}) => ({
+    id: MODELO,
+    organization_id: ORG,
+    channel_session_id: CANAL,
+    name: "lembrete_da_consulta",
+    language: "pt_BR",
+    parameter_format: "POSITIONAL",
+    components: [{ type: "BODY", text: "Oi {{1}}, sua consulta: {{2}}." }],
+    ...over,
+  });
+  const canalDaOrg = { id: CANAL, organization_id: ORG, provider: DEFAULT_CHANNEL_PROVIDER, archived_at: null };
+
+  it("PATCH persiste o modelo da organização e permite voltar a nenhum", async () => {
+    authOk();
+    const rows = [linha({ id: TIPO_DA_ORG, organization_id: ORG })];
+    makeAdmin(rows, [canalDaOrg], [modelo()]);
+    const { PATCH } = await import("./route");
+    expect((await PATCH(req("PATCH", { id: TIPO_DA_ORG, reminder_meta_template_id: MODELO }))).status).toBe(200);
+    expect(rows[0]?.reminder_meta_template_id).toBe(MODELO);
+    // Com o número do mesmo pedido, sendo o dono do modelo: aceita.
+    expect(
+      (await PATCH(req("PATCH", { id: TIPO_DA_ORG, reminder_channel_session_id: CANAL, reminder_meta_template_id: MODELO }))).status,
+    ).toBe(200);
+    expect((await PATCH(req("PATCH", { id: TIPO_DA_ORG, reminder_meta_template_id: null }))).status).toBe(200);
+    expect(rows[0]?.reminder_meta_template_id).toBeNull();
+  });
+
+  it.each([
+    ["de outra organização", { organization_id: OUTRA_ORG }],
+    ["com variável nomeada", { parameter_format: "NAMED", components: [{ type: "BODY", text: "Oi {{nome}}" }] }],
+    ["com mídia no cabeçalho", { components: [{ type: "HEADER", format: "IMAGE" }, { type: "BODY", text: "Oi {{1}}" }] }],
+    ["com mais de quatro variáveis", { components: [{ type: "BODY", text: "{{1}} {{2}} {{3}} {{4}} {{5}}" }] }],
+  ])("recusa modelo %s antes de escrever", async (_caso, over) => {
+    authOk();
+    const { escritas } = makeAdmin([linha({ id: TIPO_DA_ORG, organization_id: ORG })], [canalDaOrg], [modelo(over)]);
+    const { PATCH } = await import("./route");
+    const res = await PATCH(req("PATCH", { id: TIPO_DA_ORG, reminder_meta_template_id: MODELO }));
+    expect(res.status).toBe(422);
+    expect((await corpoDeErro(res)).error.code).toBe("validation_failed");
+    expect(escritas).toHaveLength(0);
+  });
+
+  it("recusa modelo de OUTRO número que o escolhido no mesmo pedido — o lembrete nunca troca de número", async () => {
+    authOk();
+    const { escritas } = makeAdmin(
+      [linha({ id: TIPO_DA_ORG, organization_id: ORG })],
+      [canalDaOrg],
+      [modelo({ channel_session_id: OUTRO_CANAL })],
+    );
+    const { PATCH } = await import("./route");
+    const res = await PATCH(
+      req("PATCH", { id: TIPO_DA_ORG, reminder_channel_session_id: CANAL, reminder_meta_template_id: MODELO }),
+    );
+    expect(res.status).toBe(422);
+    expect((await corpoDeErro(res)).error.message).toMatch(/outro número/);
+    expect(escritas).toHaveLength(0);
+  });
+
+  it("POST valida e persiste o modelo no nascimento do tipo", async () => {
+    authOk();
+    const rows: Linha[] = [];
+    makeAdmin(rows, [canalDaOrg], [modelo()]);
+    const { POST } = await import("./route");
+    const res = await POST(
+      req("POST", { name: "Retorno", category: "retorno", duration_minutes: 15, location_kind: "in_person", reminder_meta_template_id: MODELO }),
+    );
+    expect(res.status).toBe(201);
+    expect(rows[0]?.reminder_meta_template_id).toBe(MODELO);
   });
 });

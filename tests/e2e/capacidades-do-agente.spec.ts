@@ -25,6 +25,7 @@ import { test, expect, type Page } from "./helpers/test";
 import { TETO_TOOLS_POR_AGENTE } from "@/lib/mcp/tools/selecao-por-pacote";
 
 import { loginComoAdmin } from "./helpers/login-admin";
+import { abrirConfiguracoesAvancadas } from "./helpers/editor-do-agente";
 
 const CREDS_PATH = path.join(process.cwd(), ".e2e-creds.json");
 // Versionada de propósito: `.superpowers/evidence/` está no `.gitignore`, e o
@@ -69,35 +70,9 @@ const TOOLS_DO_SEED = [
   "crm_get_lead",
   "crm_move_lead_stage",
   "crm_list_leads",
-  // ⚠️ AS OITO ABAIXO NÃO SÃO ENFEITE: elas existem para o cenário ESTOURAR.
-  //
-  // A jornada do teto (issue #162) só existe se a soma passar do teto: eram 3
-  // do seed + 18 de "Atender" = 21 contra teto 20, e a tela recusava dizendo
-  // "faltam 1 vaga". Com teto 25 essas mesmas 21 passam, a recusa nunca acontece
-  // e o caso vira um clique que sempre dá certo — verde sem medir nada.
-  //
-  // A cada subida do teto a aritmética ameaçava caber de novo. Com teto 27
-  // (a proposta comercial entrou no `vender` e o teto subiu com ela) as oito
-  // reproduzem a MESMA conta: com os 3 do seed, 11 + 17 = 28 > 27, recusa por
-  // 1 vaga; desligar uma das oito deixa 10 + 17 = 27, que é o teto exato e
-  // passa. O que segura o caso é essa soma estourar por exatamente UMA vaga —
-  // estourar por 2 muda o texto da tela e o caso morre, caber no teto faz a
-  // recusa sumir e o caso virar verde sem medir nada.
-  //
-  // Com o teto em 26 (merge main→dev 2026-09-18: a base do `vender` cresceu),
-  // 9 + 17 = 26 CABE e a recusa some — então a DÉCIMA entra: 10 + 17 = 27,
-  // recusa por 1 vaga; desligar uma deixa 9 + 17 = 26, o teto exato, e passa.
-  // Ver `TETO_TOOLS_POR_AGENTE` e `tests/unit/teto-do-atender-bate-com-a-recusa-da-spec.test.ts`.
-  //
-  // Os 17 são o pacote "Atender" DEPOIS da #528, e foi ela que mudou o número:
-  // a crítica que o pacote contava (o envio de WhatsApp, que o motor descarta
-  // em todo turno) deixou de ser oferecida, e com ela saiu uma vaga da conta.
-  //
-  // As escolhidas ficam FORA do pacote "Atender" de propósito — se alguma
-  // estivesse dentro, a união seria menor que a soma e a conta acima não valeria.
-  // Quatro são a família de agenda, que é o assunto do defeito que subiu o teto
-  // pela primeira vez; as quatro últimas são leitura pura de outros pacotes,
-  // para a aritmética continuar estourando a cada subida.
+  // As oito abaixo ficam fora de "Atender". Com 11 ferramentas no seed e 21
+  // vagas exigidas pelo pacote, 11 + 21 = 32 contra teto 31: falta uma vaga.
+  // Desligar o índice 2 deixa 10 + 21 = 31, o teto exato.
   "crm_find_free_slots",
   "crm_list_appointments",
   "crm_book_appointment",
@@ -106,9 +81,6 @@ const TOOLS_DO_SEED = [
   "crm_list_event_types",
   "crm_list_human_cases",
   "crm_list_knowledge_sources",
-  // A DÉCIMA: idem, para o teto 26 — sem ela, 9 + 17 = 26 cabe e a recusa some.
-  // Leitura de previsão do funil, fora de "Atender" como as outras.
-  "crm_get_pipeline_forecast",
 ];
 
 /**
@@ -143,6 +115,8 @@ async function abrirConfiguracao(page: Page): Promise<void> {
   await page.goto(`/app/ai/agents/${AGENTE}`);
   // A primeira renderização desta rota em `next start` leva dezenas de
   // segundos (medido: >30s no primeiro acesso, 4s nos seguintes).
+  // As capacidades ficam no modo avançado (doc 434).
+  await abrirConfiguracoesAvancadas(page);
   await page.getByTestId("tool-picker").waitFor({ state: "visible", timeout: 90_000 });
 }
 

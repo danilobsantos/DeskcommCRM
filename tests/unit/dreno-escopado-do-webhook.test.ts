@@ -28,6 +28,7 @@ vi.mock("@/lib/event-log/dispatcher", () => ({
 }));
 
 import { drainEventLog } from "@/lib/event-log/drain";
+import type * as EventLogDispatcher from "@/lib/event-log/dispatcher";
 
 interface Chamada {
   tabela: string;
@@ -35,13 +36,27 @@ interface Chamada {
   payload?: Record<string, unknown>;
   filtros: Array<[string, string, unknown]>;
 }
+type Filtro = (linha: Record<string, unknown>) => boolean;
+
+function antesDe(valor: unknown, limite: unknown, inclusivo = false): boolean {
+  if (valor === null || valor === undefined || limite === null || limite === undefined) return false;
+  const instante = Date.parse(String(valor));
+  const teto = Date.parse(String(limite));
+  return Number.isFinite(instante) && Number.isFinite(teto) && (inclusivo ? instante <= teto : instante < teto);
+}
 
 function dublarAdmin(linhas: Array<Record<string, unknown>>) {
   const chamadas: Chamada[] = [];
+  const linhasDaTabela = linhas.map((linha) => structuredClone(linha));
   function cadeia(tabela: string) {
     const registro: Chamada = { tabela, op: "select", filtros: [] };
+    const filtros: Filtro[] = [];
+    let colunas: string | null = null;
+    let ordem: { coluna: string; asc: boolean } | null = null;
+    let teto = Infinity;
     const self: Record<string, unknown> = {
-      select: () => {
+      select: (c: string) => {
+        colunas = c;
         if (registro.op === "select") chamadas.push(registro);
         return self;
       },
@@ -53,31 +68,61 @@ function dublarAdmin(linhas: Array<Record<string, unknown>>) {
       },
       eq: (c: string, v: unknown) => {
         registro.filtros.push(["eq", c, v]);
+        filtros.push((linha) => linha[c] !== null && linha[c] !== undefined && linha[c] === v);
+        return self;
+      },
+      is: (c: string, v: unknown) => {
+        registro.filtros.push(["is", c, v]);
+        filtros.push((linha) => linha[c] === v);
         return self;
       },
       lt: (c: string, v: unknown) => {
         registro.filtros.push(["lt", c, v]);
+        filtros.push((linha) => antesDe(linha[c], v));
         return self;
       },
-      or: (v: unknown) => {
-        registro.filtros.push(["or", "", v]);
+      lte: (c: string, v: unknown) => {
+        registro.filtros.push(["lte", c, v]);
+        filtros.push((linha) => antesDe(linha[c], v, true));
         return self;
       },
-      in: (c: string, v: unknown) => {
+      in: (c: string, v: unknown[]) => {
         registro.filtros.push(["in", c, v]);
+        filtros.push((linha) => v.includes(linha[c]));
         return self;
       },
-      order: (c: string, o: unknown) => {
+      order: (c: string, o: { ascending: boolean }) => {
         registro.filtros.push(["order", c, o]);
+        ordem = { coluna: c, asc: o.ascending };
         return self;
       },
-      limit: () => self,
+      limit: (n: number) => {
+        teto = n;
+        return self;
+      },
       then: (resolve: (r: unknown) => void) => {
-        if (registro.op === "update") return resolve({ data: [{ id: "e1" }], error: null });
-        if (tabela === "organizations") {
-          return resolve({ data: [{ id: "org-1", status: "active" }], error: null });
+        const fonte =
+          tabela === "organizations"
+            ? [{ id: "org-1", status: "active" }]
+            : tabela === "event_log"
+              ? linhasDaTabela
+              : [];
+        const encontradas = fonte.filter((linha) => filtros.every((filtro) => filtro(linha)));
+        if (registro.op === "update") {
+          for (const linha of encontradas) Object.assign(linha, registro.payload);
         }
-        resolve({ data: linhas, error: null });
+        let resultado = encontradas;
+        if (ordem) {
+          const { coluna, asc } = ordem;
+          resultado = [...resultado].sort((a, b) => (String(a[coluna]) < String(b[coluna]) ? -1 : 1) * (asc ? 1 : -1));
+        }
+        resultado = resultado.slice(0, teto);
+        if (colunas) {
+          resultado = resultado.map((linha) =>
+            Object.fromEntries(colunas!.split(",").map((coluna) => [coluna.trim(), linha[coluna.trim()]])),
+          );
+        }
+        resolve({ data: resultado, error: null });
       },
     };
     return self;
@@ -96,6 +141,9 @@ const LINHA = {
   consumed_by: [],
   attempts: 0,
   created_at: new Date().toISOString(),
+  updated_at: new Date().toISOString(),
+  status: "pending",
+  next_attempt_at: null,
 };
 
 const ESCOPO = { organizationId: "org-1", handlers: ["followup-gatilho-retorno.v1"] };
@@ -219,9 +267,7 @@ describe("drainEventLog com escopo", () => {
 
 describe("dispatchEvent com soHandlers", () => {
   it("roda só os handlers pedidos; os outros do mesmo evento ficam intocados", async () => {
-    const real = await vi.importActual<typeof import("@/lib/event-log/dispatcher")>(
-      "@/lib/event-log/dispatcher",
-    );
+    const real = await vi.importActual<typeof EventLogDispatcher>("@/lib/event-log/dispatcher");
     const rodou: string[] = [];
     for (const key of ["escopado.v1", "outro.v1"]) {
       real.registerHandler({
