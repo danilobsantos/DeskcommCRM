@@ -114,6 +114,10 @@ class FakeQuery implements PromiseLike<{ data: unknown; error: { message: string
     return this;
   }
 
+  is(col: string, val: null): this {
+    return this.or(`${col}.is.${val}`);
+  }
+
   lt(col: string, val: unknown): this {
     this.filtros.push({ op: "lt", col, val });
     return this;
@@ -148,7 +152,7 @@ class FakeQuery implements PromiseLike<{ data: unknown; error: { message: string
       if (f.op === "lte") return `${f.col} <= ${sqlLiteral(f.val)}`;
       if (f.op === "lt") return `${f.col} < ${sqlLiteral(f.val)}`;
       if (f.op === "in") return `${f.col} in (${(f.val as unknown[]).map(sqlLiteral).join(",")})`;
-      // PostgREST "col.is.null,col.lte.<iso>" — o único shape que drain.ts emite.
+      // Predicados PostgREST que este dublê entende.
       const partes = f.raw!.split(",").map((p) => {
         const [col, kind, ...resto] = p.split(".");
         const arg = resto.join(".");

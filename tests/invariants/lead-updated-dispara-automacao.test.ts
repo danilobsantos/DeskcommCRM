@@ -197,7 +197,10 @@ class FakeQuery implements PromiseLike<QResult> {
     return this;
   }
 
-  /** `next_attempt_at.is.null,next_attempt_at.lte.<iso>` — a única forma do dreno. */
+  is(col: string, val: null): this {
+    return this.or(`${col}.is.${val}`);
+  }
+
   or(raw: string): this {
     this.filters.push({ op: "or", raw });
     return this;
@@ -232,8 +235,7 @@ class FakeQuery implements PromiseLike<QResult> {
       if (f.op === "lte") return `${prefix}${f.col} <= ${sqlLiteral(f.val)}`;
       if (f.op === "in")
         return `${prefix}${f.col} in (${(f.val as unknown[]).map(sqlLiteral).join(", ")})`;
-      // `or` cru do PostgREST: `col.is.null,col.lte.<iso>` (dreno) e
-      // `is_active.eq.true,is_active.is.null` (motor). Só o que eles emitem.
+      // Predicados PostgREST de prazo (dreno) e de regra ativa (motor).
       const partes = (f.raw ?? "").split(",").map((p) => {
         const [col, tipo, ...resto] = p.split(".");
         const arg = resto.join(".");
